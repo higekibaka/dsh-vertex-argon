@@ -96,6 +96,27 @@ export const storedRecordSchema = z.preprocess(value => {
   return record
 }, recordSchema)
 
+export const DIAGNOSTIC_RETENTION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+function validateRetentionOptions(options = {}) {
+  const maxAgeMs = options?.maxAgeMs === undefined ? DIAGNOSTIC_RETENTION_TTL_MS : options.maxAgeMs
+  if (!Number.isSafeInteger(maxAgeMs) || maxAgeMs < 1 || maxAgeMs > DIAGNOSTIC_RETENTION_TTL_MS) {
+    throw new Error('Invalid diagnostic retention TTL')
+  }
+  const now = options?.now === undefined ? Date.now : options.now
+  if (typeof now !== 'function') throw new Error('Invalid diagnostic clock')
+  return { maxAgeMs, now }
+}
+
+function isExpiredTimestamp(startedAt, nowMs, maxAgeMs) {
+  const ts = Date.parse(startedAt)
+  return !Number.isFinite(ts) || nowMs - ts > maxAgeMs
+}
+
+function isExpiredRow(row, nowMs, maxAgeMs) {
+  return Boolean(row && typeof row === 'object' && typeof row.startedAt === 'string' && isExpiredTimestamp(row.startedAt, nowMs, maxAgeMs))
+}
+
 export const diagnosticDomain = {
   name: 'vertex_argon_diagnostics',
   version: 2,
@@ -104,7 +125,8 @@ export const diagnosticDomain = {
   tables: { requests: { valueSchema: storedRecordSchema } },
 }
 
-export function diagnosticWriter(domain, warn = () => {}, limit = 200) {
+export function diagnosticWriter(domain, warn = () => {}, limit = 200, options = {}) {
+  const { maxAgeMs, now } = validateRetentionOptions(options)
   let tail = Promise.resolve()
   let pending = 0
   let closed = false
@@ -119,6 +141,28 @@ export function diagnosticWriter(domain, warn = () => {}, limit = 200) {
     }
   }
   const table = domain.table('requests')
+  const scheduleInitialPrune = () => {
+    try {
+      const nowMs = now()
+      const hasExpired = [...table.entries()].some(([, row]) => isExpiredRow(row, nowMs, maxAgeMs))
+      if (!hasExpired) return
+      tail = tail
+        .then(async () => {
+          if (failed) return
+          const cutoffNow = now()
+          for (const [id, row] of [...table.entries()]) {
+            if (isExpiredRow(row, cutoffNow, maxAgeMs)) {
+              if (!(await table.delete(id))) throw new Error('diagnostic retention failed')
+            }
+          }
+        })
+        .catch(() => {
+          failed = true
+          notify()
+        })
+    } catch {}
+  }
+  scheduleInitialPrune()
   return {
     record(value) {
       if (closed || failed || pending >= 32) {
@@ -134,8 +178,25 @@ export function diagnosticWriter(domain, warn = () => {}, limit = 200) {
       tail = tail
         .then(async () => {
           if (failed) return
+          const nowMs = now()
+          const incomingExpired = isExpiredTimestamp(parsed.data.startedAt, nowMs, maxAgeMs)
+          const retained = []
+          for (const [id, row] of [...table.entries()]) {
+            if (id === parsed.data.id) continue
+            if (isExpiredRow(row, nowMs, maxAgeMs)) {
+              if (!(await table.delete(id))) throw new Error('diagnostic retention failed')
+            } else {
+              retained.push([id, row])
+            }
+          }
+          if (incomingExpired) {
+            if ([...table.entries()].some(([id]) => id === parsed.data.id)) {
+              if (!(await table.delete(parsed.data.id))) throw new Error('diagnostic retention failed')
+            }
+            return
+          }
           // Bolt ⚡: Optimized ISO 8601 date string sorting by replacing slow localeCompare with operators
-          const oldest = [...table.entries()].filter(([id]) => id !== parsed.data.id).sort((a, b) => a[1].startedAt < b[1].startedAt ? -1 : (a[1].startedAt > b[1].startedAt ? 1 : 0))
+          const oldest = retained.sort((a, b) => a[1].startedAt < b[1].startedAt ? -1 : (a[1].startedAt > b[1].startedAt ? 1 : 0))
           for (const [id] of oldest.slice(0, Math.max(0, oldest.length - limit + 1))) {
             if (!(await table.delete(id))) throw new Error('diagnostic retention failed')
           }
@@ -152,9 +213,10 @@ export function diagnosticWriter(domain, warn = () => {}, limit = 200) {
     list(max = 20) {
       try {
         const cap = Math.min(Math.max(1, Number(max) || 20), limit)
+        const nowMs = now()
         return [...table.entries()]
           .map(([, value]) => storedRecordSchema.safeParse(value))
-          .filter(result => result.success).map(result => result.data)
+          .filter(result => result.success && !isExpiredTimestamp(result.data.startedAt, nowMs, maxAgeMs)).map(result => result.data)
           // Bolt ⚡: Optimized ISO 8601 date string sorting by replacing slow localeCompare with operators
           .sort((a, b) => b.startedAt < a.startedAt ? -1 : (b.startedAt > a.startedAt ? 1 : 0))
           .slice(0, cap)
@@ -173,10 +235,15 @@ export function diagnosticWriter(domain, warn = () => {}, limit = 200) {
   }
 }
 
-export function createDiagnosticHub(limit = 200) {
+export function createDiagnosticHub(limit = 200, options = {}) {
+  const { maxAgeMs, now } = validateRetentionOptions(options)
   const memory = new Map()
   let activeWriter = null
   const trimMemory = () => {
+    const nowMs = now()
+    for (const [id, row] of [...memory.entries()]) {
+      if (isExpiredTimestamp(row.startedAt, nowMs, maxAgeMs)) memory.delete(id)
+    }
     if (memory.size <= limit) return
     // Bolt ⚡: Optimized ISO 8601 date string sorting by replacing slow localeCompare with operators
     const sorted = [...memory.entries()].sort((a, b) => a[1].startedAt < b[1].startedAt ? -1 : (a[1].startedAt > b[1].startedAt ? 1 : 0))
@@ -188,6 +255,11 @@ export function createDiagnosticHub(limit = 200) {
     record(value) {
       const parsed = recordSchema.safeParse(value)
       if (!parsed.success) return
+      if (isExpiredTimestamp(parsed.data.startedAt, now(), maxAgeMs)) {
+        memory.delete(parsed.data.id)
+        trimMemory()
+        return
+      }
       memory.set(parsed.data.id, parsed.data)
       trimMemory()
       activeWriter?.record(parsed.data)
@@ -195,6 +267,10 @@ export function createDiagnosticHub(limit = 200) {
     link(id, association) {
       const current = memory.get(id)
       if (!current || current.association || current.sessionHash !== diagnosticSessionHash(association?.sessionId)) return
+      if (isExpiredTimestamp(current.startedAt, now(), maxAgeMs)) {
+        memory.delete(id)
+        return
+      }
       const parsed = recordSchema.safeParse({ ...current, association })
       if (!parsed.success) return
       memory.set(id, parsed.data)
@@ -213,14 +289,17 @@ export function createDiagnosticHub(limit = 200) {
       if (activeWriter === writer) activeWriter = null
     },
     listRecent(max = 20) {
+      trimMemory()
+      const nowMs = now()
       const cap = Math.min(Math.max(1, Number(max) || 20), limit)
       const merged = new Map(memory)
       if (activeWriter) {
         for (const item of activeWriter.list(limit)) {
-          if (!merged.has(item.id)) merged.set(item.id, item)
+          if (!merged.has(item.id) && !isExpiredTimestamp(item.startedAt, nowMs, maxAgeMs)) merged.set(item.id, item)
         }
       }
       return [...merged.values()]
+        .filter(item => !isExpiredTimestamp(item.startedAt, nowMs, maxAgeMs))
         .sort((a, b) => b.startedAt < a.startedAt ? -1 : (b.startedAt > a.startedAt ? 1 : 0))
         .slice(0, cap)
     },

@@ -6,7 +6,13 @@ import { hostClientModule } from './host-internals.mjs'
 import { SERVICE_TIERS, SERVICE_TIER_CAPABILITIES, resolveServicePolicy } from '../service-level.js'
 import { Config } from '../index.js'
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
-function render(value = {}, writable = true, { status = 'ready', language = 'zh', remote, api, globalAccess = true, formController, intl } = {}) {
+/** 注册时的薄包装只兜底 form/t，这里逐层展开到真正的面板组件。 */
+function unwrapClient(node) {
+  let current = node
+  for (let depth = 0; depth < 4 && current && typeof current.type === 'function'; depth++) current = current.type(current.props)
+  return current
+}
+function render(value = {}, writable = true, { status = 'ready', language = 'zh', remote, api, globalAccess = true, formController, intl, bare = false } = {}) {
   let declaration, settings, inspector, dictionary, dictionaries
   const writes = [], disposers = []
   let snapshot = {status,writable,value}
@@ -22,11 +28,14 @@ function render(value = {}, writable = true, { status = 'ready', language = 'zh'
     sidebarRightTabs:{register:()=>()=>{}}, sidebarRight:{openTab:()=>{}},
     locale:{register:(_ns,dict)=>{dictionaries=dict;dictionary=dict[language];return()=>{}},bind:()=>key=>dictionary[key]},
     configForms:{get:()=>form,whileServed:(_ids,fn)=>fn()},
-    slots:{inject:(_name,fn)=>fn(),entries:()=>[],subscribe:()=>()=>{},register:(options,component)=>{if(options.name==='settings.section')settings={options,component};if(options.name==='sidebar.right.pane.tab')inspector={options,component};return()=>{}}},
+    slots:{inject:(_name,fn)=>fn(),entries:()=>[],subscribe:()=>()=>{},register:(options,component)=>{if(options.name==='plugins.bundle.config')settings={options,component};if(options.name==='sidebar.right.pane.tab')inspector={options,component};return()=>{}}},
   }
   plugin.apply(ctx)
   assert.ok(settings)
-  const tree=settings.component({...settings.options.inject(),useRemoteAccess:()=>globalAccess,t:key=>dictionary[key]})
+  assert.equal(settings.options.key,'dsh-vertex-argon')
+  // 宿主的插件详情页只传 { view: 'page' }；bare 模式复现这条真实路径。
+  const panelProps=bare?{view:'page'}:{...settings.options.inject(),useRemoteAccess:()=>globalAccess,t:key=>dictionary[key]}
+  const tree=unwrapClient(settings.component(panelProps))
   const all=[];const walk=x=>{if(!x||typeof x!=='object')return;all.push(x);for(const child of x.children??[])walk(child)};walk(tree)
   // Exercise the actual Operations disclosure to obtain the same recovery component;
   // only its business lifecycle is then isolated for the existing confirmation/CAS tests.
@@ -45,7 +54,7 @@ function render(value = {}, writable = true, { status = 'ready', language = 'zh'
     return panelHarness(React,element,overrides)
   }
   return {tree,all,writes,dictionary,dictionaries,recovery,remoteProps:inspector.options.inject(),
-    settingsPanel:()=>panelHarness(React,{type:settings.component,props:{...settings.options.inject(),useRemoteAccess:()=>globalAccess,t:key=>dictionary[key]}},{}),
+    settingsPanel:()=>panelHarness(React,{type:props=>unwrapClient(settings.component(props)),props:{...settings.options.inject(),useRemoteAccess:()=>globalAccess,t:key=>dictionary[key]}},{}),
     setForm:next=>{snapshot={...snapshot,...next}},close:async()=>{for(const d of disposers.reverse())await d()}}
 }
 
@@ -876,4 +885,17 @@ test('Gemini Files API upload consent defaults off, requires writable form, revo
     await r.all.find(x=>x.type==='button'&&x.children.includes(r.dictionary.resetDefaults)).props.onClick()
     assert.equal(controller.getSnapshot().value.allowGeminiFilesApi,false)
   }finally{await r.close();await controller.dispose()}
+})
+test('插件详情页仅传 view=page 时闭包仍提供 form 与 t，并可写配置', async () => {
+  const r = render({}, true, { bare: true })
+  try {
+    assert.equal(r.tree.props['aria-label'], r.dictionary.title)
+    assert.equal(r.tree.type, 'section')
+    assert.ok(r.all.some(x => x.type === 'h3' && x.children.includes(r.dictionary.generalTitle)))
+    assert.ok(r.all.some(x => x.props?.role === 'region' && x.props['aria-label'] === r.dictionary.summaryLabel))
+    const toggle = r.all.find(x => x.props?.role === 'switch')
+    assert.ok(toggle, '显示开关由闭包提供的 form 驱动')
+    await toggle.props.onClick()
+    assert.deepEqual(r.writes.at(-1), ['showInModelPicker', false])
+  } finally { await r.close() }
 })

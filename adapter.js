@@ -9,13 +9,15 @@ import { SERVICE_TIERS, resolveServicePolicy, mergeServiceHeaders } from './serv
 import {
   generateContentHistory,
   resolveOfficialGemini4Model,
+  isGoogleApiModel,
+  officialUpstreamModel as resolveOfficialUpstreamModel,
   resolveGemini4ReasoningLevel,
   defaultReasoningForModel,
   TOOL_RETRIEVAL_MODES,
   DEFAULT_TOOL_RETRIEVAL_MODE,
   supportsInteractionsToolRetrieval,
 } from './interactions-input.js'
-export { TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsToolRetrieval } from './interactions-input.js'
+export { isGoogleApiModel, TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsToolRetrieval } from './interactions-input.js'
 import { createGoogleSignatureBridge } from './google-signatures.js'
 import { createInteractionQuery } from './interaction-query.js'
 import { interactionsEndpoint, inferInteractionsApiVersion } from './interaction-transport.js'
@@ -41,16 +43,11 @@ export const HYDROGEN_MODEL = 'gemini-4-hydrogen'
 export const GOOGLE_API_HYDROGEN_MODEL = 'gemini-4-hydrogen-google'
 export const NEON_MODEL = 'gemini-4-neon'
 export const GOOGLE_API_NEON_MODEL = 'gemini-4-neon-google'
-/** Gemini API 官方直连模型判定（Argon、Carbon、Hydrogen 与 Neon，支持可选 models/ 前缀）。 */
-export function isGoogleApiModel(modelId) {
-  return resolveOfficialGemini4Model(modelId)?.isGoogleApi ?? false
-}
 /** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值回落默认 Argon，未知非空模型报错。 */
 export function officialUpstreamModel(modelId) {
-  if (modelId === undefined || modelId === null || modelId === '') return MODEL
-  const resolved = resolveOfficialGemini4Model(modelId)
-  if (!resolved) throw new LlmError(`Unknown Gemini 4 official model: ${String(modelId)}`, 'UNKNOWN_MODEL')
-  return resolved.upstreamModel
+  return resolveOfficialUpstreamModel(modelId, {
+    createError: (message, code) => new LlmError(message, code),
+  })
 }
 export const LEVELS = ['low', 'medium', 'high']
 /**

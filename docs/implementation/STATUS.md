@@ -1,9 +1,9 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.4.0）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.4.1）
 
-- **用户工程版本**：`2.4.0`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.4.1`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.4.0` 新增 Gemini Developer API 官方四模型（`*-google`）的显式授权文件切片能力（第 15 项配置 `allowGeminiFilesApi`、延迟热注册工具 `argon_slice_file`、8 MiB 分块续传与 `ACTIVE` 轮询客户端 `files-transport.js`、Interactions + GenerateContent 双协议原生切片注入与 6 切片活跃窗口卸载，经两轮 GPT-6.2 Astra xhigh 跨族审查与总工 Triage 全部必改项闭环）。
-- **验证状态**：2026-11-24 完成 `v2.4.0` 发版前离线全量回归：挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH` 时，**41 个测试文件，782 项测试，782 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`（本轮为离线验证，无新增云端 live 请求）。
+- **本轮范围**：`v2.4.1` 将设置面板从 `settings.section` 迁移至插件详情页内联槽位 `plugins.bundle.config`（增补 `@deepseek-ai/dsh-client-ui-plugin-manager` 注入），为 `vertex_argon_diagnostics` 与 `vertex_argon_responses` 新增 30 天 TTL 自动过期清理，并消除 `adapter.js` 与 `interaction-adapter.js` 的循环导入。
+- **验证状态**：2026-12-05 完成 `v2.4.1` 发版前离线全量回归：挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH` 时，**41 个测试文件，787 项测试，787 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`（本轮为离线验证，无新增云端 live 请求）。
 
 ## 1. 生产文件边界
 
@@ -90,6 +90,9 @@
   - **集成改动**：[index.js](<../../index.js>) 新增第 15 项 `volatile` 配置 `allowGeminiFilesApi`（默认 `false`）、热注册/卸载 `argon_slice_file` 与异常配置提前 `revokeConsent()`；[adapter.js](<../../adapter.js>) 接入 GenerateContent `functionResponse.parts` + `$ref` 动态授权注入并绑定请求 `configured.baseUrl`；[interaction-adapter.js](<../../interaction-adapter.js>) 与 [interactions-input.js](<../../interactions-input.js>) 接入 Interactions `function_result.result` 动态授权注入、`/v1/interactions` 门控与 per-`call_id` FIFO 工具检索降级保护；[client.js](<../../client.js>)、[locale/zh.json](<../../locale/zh.json>)、[locale/en.json](<../../locale/en.json>) 补齐设置页开关、15 项重置与双语说明；[package.json](<../../package.json>) 升至 `2.4.0` 并在 `files` 白名单增补 3 个新模块，同步更新 [CHANGELOG.md](<../../CHANGELOG.md>)、[README.md](<../../README.md>)、[AGENTS.md](<../../AGENTS.md>)、[docs/implementation/README.md](<README.md>)、[DECISIONS.md](<DECISIONS.md>) 与本文档。
   - **跨族独立审查与新增测试**：新增 [files-transport.test.mjs](<../../test/files-transport.test.mjs>)、[file-slicing.test.mjs](<../../test/file-slicing.test.mjs>)、[file-slicing-tool.test.mjs](<../../test/file-slicing-tool.test.mjs>)、[file-slicing-protocol.test.mjs](<../../test/file-slicing-protocol.test.mjs>) 并更新 [adapter.test.mjs](<../../test/adapter.test.mjs>)、[client.test.mjs](<../../test/client.test.mjs>)、[plugin-lifecycle.test.mjs](<../../test/plugin-lifecycle.test.mjs>)。经两轮 GPT-6.2 Astra（`xhigh`）独立只读审查及总工 Triage 全部必改项闭环。
   - **离线实测（2026-11-24，Asia/Shanghai，Node.js `v24.12.0`，挂载本机既有 React `19.2.0` `NODE_PATH`，`--test-isolation=none`）**：**41 个测试文件，782 项测试，782 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`。本轮未联网、未发真实上游请求。
+- **2026-12-05 `v2.4.1` 发版补记（插件详情页内联设置、30 天诊断/响应 TTL 与循环导入消除）**：
+  - **改动清单**：[client.js](<../../client.js>) 与 [package.json](<../../package.json>) 将设置面板由 `settings.section` 迁移至 `plugins.bundle.config`（`key: 'dsh-vertex-argon'`）并新增 `@deepseek-ai/dsh-client-ui-plugin-manager` 注入；[diagnostic-store.js](<../../diagnostic-store.js>) 与 [response-store.js](<../../response-store.js>) 新增 30 天 TTL 自动过期清理并在启动/附加、写入与读取时剔除超期记录；[interactions-input.js](<../../interactions-input.js>)、[adapter.js](<../../adapter.js>) 与 [interaction-adapter.js](<../../interaction-adapter.js>) 消除模块间循环导入；[package.json](<../../package.json>) 升至 `2.4.1`，同步更新 [CHANGELOG.md](<../../CHANGELOG.md>)、[README.md](<../../README.md>)、[docs/implementation/README.md](<README.md>)、[DECISIONS.md](<DECISIONS.md>) 与本文档，并更新 [adapter.test.mjs](<../../test/adapter.test.mjs>)、[client.test.mjs](<../../test/client.test.mjs>)、[diagnostic-store.test.mjs](<../../test/diagnostic-store.test.mjs>) 与 [response-store.test.mjs](<../../test/response-store.test.mjs>)。
+  - **离线实测（2026-12-05，Asia/Shanghai，Node.js `v24.12.0`，挂载本机既有 React `19.2.0` `NODE_PATH`，`--test-isolation=none`）**：**41 个测试文件，787 项测试，787 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`。本轮未联网、未发真实上游请求。
 - **发布清单预检（上一轮，当时未生成发布包）**：`npm pack --dry-run --json --ignore-scripts --cache .tmp/npm-cache` 退出码 0，清单 32 个文件；不包含退休模块、测试、工程缓存或宣传视频。仅预检，未生成发布包、安装或发布。
 - **差异检查**：`git diff --check` 退出码 0；保留用户原有版本/兼容范围改动及未跟踪的宣传视频内容。
 - **工具定义开销**：同一真实宿主首轮组装测试的固定估算由 542 降至 503 tokens（减少 39）；这不是 Google CountTokens 测量。

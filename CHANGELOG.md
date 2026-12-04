@@ -2,6 +2,18 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.4.1] - 2026-12-05
+
+### Changed
+- **Inline Plugin Detail Settings (`client.js`, `package.json`, `test/client.test.mjs`)**:
+  - Migrated the settings panel from the standalone `settings.section` slot to the plugin manager detail-page inline slot (`plugins.bundle.config`, `key: "dsh-vertex-argon"`), adding `@deepseek-ai/dsh-client-ui-plugin-manager` to `dsh.client.inject`, removing redundant outer title/subtitle chrome, and adapting container width/spacing while preserving `form`/`t` fallback injection for older hosts.
+- **30-Day Retention TTL for Local Diagnostic & Response Stores (`diagnostic-store.js`, `response-store.js`, `docs/implementation/README.md`, `test/diagnostic-store.test.mjs`, `test/response-store.test.mjs`)**:
+  - Enforced a 30-day (`30 * 24 * 60 * 60 * 1000` ms) TTL on both `vertex_argon_diagnostics` (`DIAGNOSTIC_RETENTION_TTL_MS`) and `vertex_argon_responses` (`RESPONSE_RETENTION_TTL_MS`) with automatic expiration pruning on startup/attach, write, and read, plus injectable clock/TTL bounds validation.
+
+### Fixed
+- **Eliminated `adapter.js` ↔ `interaction-adapter.js` Circular Import (`interactions-input.js`, `adapter.js`, `interaction-adapter.js`, `test/adapter.test.mjs`)**:
+  - Moved `DEFAULT_OFFICIAL_MODEL`, `isGoogleApiModel`, and `officialUpstreamModel` into `interactions-input.js` and re-exported them cleanly from `adapter.js`, removing the runtime circular dependency between `adapter.js` and `interaction-adapter.js`.
+
 ## [2.4.0] - 2026-11-24
 
 ### Added

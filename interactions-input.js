@@ -19,6 +19,7 @@ const ALLOWED_REPLAY_STEP_TYPES = new Set([
 const MEDIA_CONTENT_TYPES = new Set(['image', 'audio', 'document', 'video'])
 
 export const OFFICIAL_GEMINI4_MODEL_RE = /^(?:models\/)?(gemini-4-(argon|carbon|hydrogen|neon))(-google)?$/i
+export const DEFAULT_OFFICIAL_MODEL = 'gemini-4-argon'
 export function resolveOfficialGemini4Model(modelId) {
   if (typeof modelId !== 'string') return null
   const match = OFFICIAL_GEMINI4_MODEL_RE.exec(modelId)
@@ -33,6 +34,21 @@ export function resolveOfficialGemini4Model(modelId) {
     isGoogleApi,
     supportsXhigh: family === 'hydrogen' || family === 'neon',
   }
+}
+/** Gemini API 官方直连模型判定（Argon、Carbon、Hydrogen 与 Neon，支持可选 models/ 前缀）。 */
+export function isGoogleApiModel(modelId) {
+  return resolveOfficialGemini4Model(modelId)?.isGoogleApi ?? false
+}
+/** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值回落默认 Argon，未知非空模型报错。 */
+export function officialUpstreamModel(modelId, { createError } = {}) {
+  if (modelId === undefined || modelId === null || modelId === '') return DEFAULT_OFFICIAL_MODEL
+  const resolved = resolveOfficialGemini4Model(modelId)
+  if (!resolved) {
+    const message = `Unknown Gemini 4 official model: ${String(modelId)}`
+    if (typeof createError === 'function') throw createError(message, 'UNKNOWN_MODEL')
+    throw Object.assign(new Error(message), { code: 'UNKNOWN_MODEL' })
+  }
+  return resolved.upstreamModel
 }
 
 export function supportsInteractionsToolRetrieval({ model, route, protocol, mode = DEFAULT_TOOL_RETRIEVAL_MODE, apiVersion } = {}) {

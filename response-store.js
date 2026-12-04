@@ -3,7 +3,8 @@ const { z } = await shared('zod')
 
 // Opt-in parsed upstream JSON, NOT HTTP bytes, committed output, or a resume store.
 // HTTP headers, request bodies and credentials are never supplied to this store.
-export const RESPONSE_LIMITS = Object.freeze({ maxRecords: 20, maxBytes: 64 * 1024 * 1024, maxRecordBytes: 16 * 1024 * 1024, maxFrames: 16384, maxActive: 4, pageChars: 65536 })
+export const RESPONSE_RETENTION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const RESPONSE_LIMITS = Object.freeze({ maxRecords: 20, maxBytes: 64 * 1024 * 1024, maxRecordBytes: 16 * 1024 * 1024, maxFrames: 16384, maxActive: 4, pageChars: 65536, maxAgeMs: RESPONSE_RETENTION_TTL_MS })
 const outcomes = ['unknown', 'done', 'max-tokens', 'tool-calls', 'error', 'aborted', 'incomplete']
 const kinds = ['gc-chunk', 'interaction-event', 'interaction-object', 'interaction-error']
 const frameSchema = z.object({ index: z.number().int().nonnegative(), hop: z.number().int().positive(), kind: z.enum(kinds), json: z.string().max(RESPONSE_LIMITS.maxRecordBytes) }).strict()
@@ -13,11 +14,18 @@ export const responseDomain = { name:'vertex_argon_responses', version:1, layout
 const inert = status => ({ observe() {}, finish:() => ({status,frames:0,omittedFrames:0,bytes:0,captureError:false}) })
 
 export function createResponseHub(options = {}) {
- const limits = { ...RESPONSE_LIMITS, ...options }
- for (const key of ['maxRecords','maxBytes','maxRecordBytes','maxFrames','maxActive']) if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > RESPONSE_LIMITS[key]) throw new Error('Invalid response retention bound')
+ const { now = Date.now, ...limitOptions } = options
+ if (typeof now !== 'function') throw new Error('Invalid response retention clock')
+ const limits = { ...RESPONSE_LIMITS, ...limitOptions }
+ for (const key of ['maxRecords','maxBytes','maxRecordBytes','maxFrames','maxActive','maxAgeMs']) if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > RESPONSE_LIMITS[key]) throw new Error('Invalid response retention bound')
+ const isExpired = (row, nowMs = now()) => { const ts = Date.parse(row.startedAt); return !Number.isFinite(ts) || nowMs - ts > limits.maxAgeMs }
  const records = new Map(), persisted = new Set(), active = new Set()
  let domain, table, detachPromise, closed=false, storageFailed=false, tail=Promise.resolve(), scheduled=false
  const trim = () => {
+  const nowMs = now()
+  for (const [id, row] of [...records]) {
+   if (isExpired(row, nowMs)) { records.delete(id); persisted.delete(id) }
+  }
   let bytes=[...records.values()].reduce((n,r)=>n+r.bytes,0)
   for (const [id,row] of [...records].sort((a,b)=>a[1].startedAt < b[1].startedAt ? -1 : (a[1].startedAt > b[1].startedAt ? 1 : 0))) {
    if (records.size <= limits.maxRecords && bytes <= limits.maxBytes) break
@@ -45,9 +53,10 @@ export function createResponseHub(options = {}) {
     if (closed || domain || detachPromise) throw new Error('Response store already attached or closed')
     try {
      table=value.table('responses');domain=value;storageFailed=false
+     const nowMs = now()
      for (const [id,row] of table.entries()) {
       const result=responseSchema.safeParse(row)
-      if (result.success && result.data.id===id && !records.has(id)) { records.set(id,result.data);persisted.add(id) }
+      if (result.success && result.data.id===id && !isExpired(result.data, nowMs) && !records.has(id)) { records.set(id,result.data);persisted.add(id) }
      }
      trim();save()
     } catch(error) { domain=undefined;table=undefined;persisted.clear();throw error }
@@ -86,6 +95,7 @@ export function createResponseHub(options = {}) {
    if(length<1||length>RESPONSE_LIMITS.pageChars)throw new Error('Invalid response page length')
    const row=records.get(id)
    if (!row || row.sessionHash!==sessionHash) return {status:'not-retained'}
+   if (isExpired(row)) { records.delete(id); persisted.delete(id); save(); return {status:'not-retained'} }
    const {frames,...metadata}=row, frame=frames[index]
    const end=frame?Math.min(offset+length,frame.json.length):0
    return {status:'available',format:'decoded-upstream-json',includesUncommittedAndReplayedFrames:true,persistence:persisted.has(id)&&!storageFailed&&!detachPromise?'disk':'memory-only',metadata:{...metadata,frames:frames.length},frame:frame?{index,hop:frame.hop,kind:frame.kind,text:frame.json.slice(offset,end),offset,totalChars:frame.json.length,nextOffset:end<frame.json.length?end:null,complete:offset===0&&end===frame.json.length}:null}

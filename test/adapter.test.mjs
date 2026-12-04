@@ -37,7 +37,7 @@ import { recordSchema, diagnosticWriter, createDiagnosticHub, diagnosticDomain }
 import { shared } from '../runtime.js'
 import { createResponseHub } from '../response-store.js'
 const { PiAiAdapter } = await shared('@deepseek-ai/dsh-llm-pi-ai')
-const { resolveRetryPolicy, BlockAssembler, createUserMessage, createToolResultMessage } = await shared('@deepseek-ai/dsh-llm')
+const { LlmError, resolveRetryPolicy, BlockAssembler, createUserMessage, createToolResultMessage } = await shared('@deepseek-ai/dsh-llm')
 const { GoogleGenAI } = await shared('@google/genai')
 import { createGoogleConnection } from '../google-connection.js'
 import { createGoogleSignatureBridge } from '../google-signatures.js'
@@ -1043,11 +1043,12 @@ test('bounded diagnostics record multi-hop continuation, checkpoint drop recover
     assert.equal(serialized.includes('fixture-key'), false)
 
     // Verify bounded retention (limit=3)
+    const recentBase = Date.now() - 10_000
     for (let i = 1; i <= 4; i++) {
       hub.record({
         ...rec,
         id: '00000000-0000-4000-8000-00000000000' + i,
-        startedAt: '2026-10-16T00:00:0' + i + '.000Z',
+        startedAt: new Date(recentBase + i * 1000).toISOString(),
       })
       await writer.flush()
     }
@@ -2468,4 +2469,73 @@ test('issue #7: installGemini4PiAiPatch safely skips frozen/read-only/non-extens
   assert.equal(classProtoInstance.streamSimple, sharedProtoSimple)
   assert.equal(Object.hasOwn(classProtoInstance, 'stream'), false)
   assert.equal(Object.hasOwn(classProtoInstance, 'streamSimple'), false)
+})
+
+test('officialUpstreamModel preserves LlmError contract and production module dependency graph has zero cycles', async () => {
+  assert.throws(
+    () => officialUpstreamModel('gemini-4-neon-preview'),
+    err => err instanceof LlmError && err.code === 'UNKNOWN_MODEL' && /Unknown Gemini 4 official model: gemini-4-neon-preview/.test(err.message),
+  )
+
+  const pureInput = await import('../interactions-input.js')
+  assert.equal(pureInput.isGoogleApiModel, isGoogleApiModel)
+  assert.equal(pureInput.officialUpstreamModel(undefined), MODEL)
+  assert.equal(pureInput.officialUpstreamModel(GOOGLE_API_NEON_MODEL), NEON_MODEL)
+  assert.throws(
+    () => pureInput.officialUpstreamModel('gemini-4-neon-preview'),
+    err => err instanceof Error && err.code === 'UNKNOWN_MODEL',
+  )
+
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const { basename, join, resolve } = await import('node:path')
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  const files = readdirSync(root).filter(f => /\.(?:js|mjs)$/.test(f)).sort()
+  const graph = new Map()
+  const staticRe = /(?:import|export)\s+(?:[^'"`]*?\s+from\s+)?['"](\.[^'"]+)['"]/g
+  const dynamicRe = /import\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g
+  for (const file of files) {
+    const src = readFileSync(join(root, file), 'utf8')
+    const deps = new Set()
+    for (const re of [staticRe, dynamicRe]) {
+      for (const m of src.matchAll(re)) {
+        const target = basename(resolve(root, m[1]))
+        if (files.includes(target)) deps.add(target)
+      }
+    }
+    graph.set(file, [...deps])
+  }
+  let idx = 0
+  const indices = new Map()
+  const low = new Map()
+  const onStack = new Set()
+  const stack = []
+  const cycles = []
+  const strongconnect = v => {
+    indices.set(v, idx)
+    low.set(v, idx)
+    idx++
+    stack.push(v)
+    onStack.add(v)
+    for (const w of graph.get(v) || []) {
+      if (!indices.has(w)) {
+        strongconnect(w)
+        low.set(v, Math.min(low.get(v), low.get(w)))
+      } else if (onStack.has(w)) {
+        low.set(v, Math.min(low.get(v), indices.get(w)))
+      }
+    }
+    if (low.get(v) === indices.get(v)) {
+      const comp = []
+      let w
+      do {
+        w = stack.pop()
+        onStack.delete(w)
+        comp.push(w)
+      } while (w !== v)
+      if (comp.length > 1 || (graph.get(v) || []).includes(v)) cycles.push(comp)
+    }
+  }
+  for (const v of files) if (!indices.has(v)) strongconnect(v)
+  assert.deepEqual(cycles, [], `Unexpected circular dependencies: ${JSON.stringify(cycles)}`)
 })

@@ -1216,12 +1216,13 @@ window.__ModuleLoader__.load({
 
       return h('section', { className: 'local-vertex-argon', 'aria-label': t('title') },
         h('style', null,
-          '.local-vertex-argon{max-width:720px;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.55}' +
+          '.local-vertex-argon{max-width:100%;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.55}' +
           '.local-vertex-argon h2{font-size:20px;line-height:1.35;margin:0 0 6px;font-weight:600}' +
           '.local-vertex-argon h3{font-size:14px;margin:0 0 8px;font-weight:600}' +
           '.local-vertex-argon p{margin:0 0 8px}.local-vertex-argon .muted{color:var(--dsw-alias-label-secondary);font-size:13px}' +
           '.local-vertex-argon .summary-bar{padding:8px 12px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);font-size:12.5px;margin:8px 0}' +
           '.local-vertex-argon .card{padding:14px 0;border-top:1px solid var(--dsw-alias-border-l1);margin-top:12px}' +
+          '.local-vertex-argon > .card:first-of-type{border-top:none;margin-top:6px;padding-top:0}' +
           '.local-vertex-argon .row{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:6px;flex-wrap:wrap}' +
           '.local-vertex-argon .group{display:flex;gap:8px;flex-wrap:wrap;align-items:center}' +
           '.local-vertex-argon button{font:inherit;flex:none;min-width:72px;padding:5px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);cursor:pointer;transition:background .15s,border-color .15s}' +
@@ -1236,8 +1237,6 @@ window.__ModuleLoader__.load({
           '.local-vertex-argon ol{padding-left:20px;margin:6px 0}.local-vertex-argon li{margin:4px 0}' +
           '.local-vertex-argon input{font:inherit;width:100%;min-width:0;padding:7px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}.local-vertex-argon label{display:block;margin:10px 0}'
         ),
-        h('h2', null, t('title')),
-        h('p', { className: 'muted' }, t('subtitle')),
         isReady
           ? h('div', { className: 'summary-bar', role: 'region', 'aria-label': t('summaryLabel') },
               h('strong', null, t('summaryLabel') + '：'),
@@ -1563,12 +1562,19 @@ window.__ModuleLoader__.load({
           name: 'conversation.chat.assistant-actions', id: INSPECTOR_KEY, order: 50, locale: ns, inject: () => ({ openInspector }),
         }, InspectorEntry)), 'vertex-argon: inspector entry')
 
+        // The bundle detail page passes { view: 'page' } only, so the wrapper closure
+        // supplies form/t while the descriptor keeps locale/inject for older hosts.
+        const bindT = () => (ctx.locale && typeof ctx.locale.bind === 'function' ? ctx.locale.bind(ns) : key => key)
+        const InlineSettings = props => h(Settings, {
+          ...props,
+          form: (props && props.form) || form,
+          t: props && typeof props.t === 'function' ? props.t : bindT(),
+        })
         ctx.effect(() => ctx.configForms.whileServed(['local-vertex-argon'], () =>
-          ctx.slots.inject('settings.section', () => ctx.slots.register({
-            name: 'settings.section', id: 'local-vertex-argon', order: 36,
-            label: () => ctx.locale.bind(ns)('title'), locale: ns, inject: () => ({ form }),
-          }, Settings)),
-        ), 'vertex-argon: settings section')
+          ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+            name: 'plugins.bundle.config', key: 'dsh-vertex-argon', locale: ns, inject: () => ({ form }),
+          }, InlineSettings)),
+        ), 'vertex-argon: plugin detail settings')
       },
     }
   },

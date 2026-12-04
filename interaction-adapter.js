@@ -4,10 +4,13 @@ import { durableInteractionTransport } from './interaction-state.js'
 import { createArgonDiagnosticTracker } from './diagnostics.js'
 import { interactionExitReason } from './interaction-lifecycle.js'
 import { resolveServicePolicy } from './service-level.js'
-import { resolveGemini4ReasoningLevel, defaultReasoningForModel } from './interactions-input.js'
+import {
+  resolveGemini4ReasoningLevel,
+  defaultReasoningForModel,
+  isGoogleApiModel,
+  officialUpstreamModel,
+} from './interactions-input.js'
 import { filesBaseEndpoint } from './files-transport.js'
-// 循环导入：adapter.js 只在本模块的函数被调用时才读取这些绑定，函数声明本身已提升。
-import { isGoogleApiModel, officialUpstreamModel } from './adapter.js'
 
 const terminalStates = new Set(['completed', 'requires_action', 'incomplete', 'failed', 'cancelled', 'budget_exceeded'])
 export function assertInteractionOptions(options, cfg, route) {

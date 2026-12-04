@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createResponseHub, responseDomain } from '../response-store.js'
-const meta = { id:'00000000-0000-4000-8000-000000000001', sessionHash:'a'.repeat(24), startedAt:'2026-10-18T00:00:00.000Z', protocol:'generate-content' }
+import { createResponseHub, RESPONSE_RETENTION_TTL_MS, responseDomain } from '../response-store.js'
+const RECENT_BASE_MS = Date.now() - 60_000
+const meta = { id:'00000000-0000-4000-8000-000000000001', sessionHash:'a'.repeat(24), startedAt:new Date(RECENT_BASE_MS).toISOString(), protocol:'generate-content' }
 const page = (hub, extra={}) => hub.read({id:meta.id,sessionHash:meta.sessionHash,...extra})
 function store() {
  const rows=new Map();let closed=false
@@ -64,7 +65,7 @@ test('slow writes and interleaved evictions never exceed the disk record bound, 
  const started=Array.from({length:8},deferred), gates=Array.from({length:8},deferred),rows=new Map();let writes=0,peak=0
  const hub=createResponseHub({maxRecords:1})
  hub.attach({table:()=>({entries:()=>[...rows.entries()][Symbol.iterator](),put:async(id,row)=>{const n=writes++;started[n].resolve();await gates[n].promise;rows.set(id,row);peak=Math.max(peak,rows.size)},delete:async id=>rows.delete(id)}),close:async()=>{}})
- const finish=i=>{const c=hub.begin({...meta,id:meta.id.slice(0,-1)+i,startedAt:'2026-10-18T00:00:0'+i+'.000Z'},true);c.observe('gc-chunk',1,{i});c.finish('done')}
+ const finish=i=>{const c=hub.begin({...meta,id:meta.id.slice(0,-1)+i,startedAt:new Date(RECENT_BASE_MS + i * 1000).toISOString()},true);c.observe('gc-chunk',1,{i});c.finish('done')}
  finish(1)
  for(let i=0;i<8;i++){await started[i].promise;if(i<7)finish(i+2);gates[i].resolve()}
  await hub.flush();assert.equal(rows.size,1);assert.equal(peak,1);await hub.close()
@@ -91,4 +92,35 @@ test('opt-in retention accepts interaction-error frames cleanly without captureE
  assert.equal(summary.status,'captured');assert.equal(summary.captureError,false);assert.equal(summary.frames,1)
  const res=page(hub);assert.equal(res.status,'available');assert.equal(res.frame.kind,'interaction-error')
  assert.deepEqual(JSON.parse(res.frame.text),{error:{code:400,status:'INVALID_ARGUMENT'}})
+})
+test('30-day TTL purges expired captures on attach and on read and rejects invalid bounds',async()=>{
+ const t0=Date.UTC(2027,0,1)
+ let currentNow=t0+RESPONSE_RETENTION_TTL_MS
+ const f=store()
+ const expiredId='00000000-0000-4000-8000-000000000011'
+ const boundaryId='00000000-0000-4000-8000-000000000012'
+ const freshId='00000000-0000-4000-8000-000000000013'
+ const makeRow=(id,offsetMs)=>({schemaVersion:1,id,sessionHash:meta.sessionHash,startedAt:new Date(t0+offsetMs).toISOString(),protocol:'generate-content',outcome:'done',bytes:2048,omittedFrames:0,captureError:false,frames:[{index:0,hop:1,kind:'gc-chunk',json:'{"ok":true}'}]})
+ f.rows.set(expiredId,makeRow(expiredId,-1))
+ f.rows.set(boundaryId,makeRow(boundaryId,0))
+ f.rows.set(freshId,makeRow(freshId,10_000))
+
+ const hub=createResponseHub({now:()=>currentNow})
+ hub.attach(f.domain)
+ await hub.flush()
+ assert.equal(f.rows.has(expiredId),false,'expired capture must be purged from disk on attach')
+ assert.equal(f.rows.has(boundaryId),true,'exact 30-day boundary remains retained')
+ assert.equal(f.rows.has(freshId),true)
+ assert.equal(page(hub,{id:expiredId}).status,'not-retained')
+ assert.equal(page(hub,{id:boundaryId}).status,'available')
+
+ currentNow+=1
+ assert.equal(page(hub,{id:boundaryId}).status,'not-retained','expired capture becomes unreadable on clock advance')
+ await hub.flush()
+ assert.equal(f.rows.has(boundaryId),false,'expired capture is also purged from disk after read')
+ assert.equal(page(hub,{id:freshId}).status,'available')
+ await hub.close()
+
+ assert.throws(()=>createResponseHub({maxAgeMs:0}),/Invalid response retention bound/)
+ assert.throws(()=>createResponseHub({maxAgeMs:RESPONSE_RETENTION_TTL_MS+1}),/Invalid response retention bound/)
 })
