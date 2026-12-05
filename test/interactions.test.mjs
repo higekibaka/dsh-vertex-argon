@@ -1384,3 +1384,80 @@ test('in-stream transient error codes (service_unavailable, too_many_requests, r
   }
 })
 
+test('usageOf honors initial_input_tokens and buildInteractionRequest canonicalizes outbound tool parameter keys', async () => {
+  // 1) Direct streamInteractions usageOf with cumulative multi-step initial_input_tokens.
+  const multiStep = await run([
+    created,
+    start(0, 'model_output'), delta(0, 'text', { text: 'OK' }), stop(0),
+    done('completed', { initial_input_tokens: 100, total_input_tokens: 250, total_cached_tokens: 180, total_output_tokens: 10, total_thought_tokens: 5, total_tokens: 265 }),
+  ])
+  assert.deepEqual(multiStep.chunks.find(c => c.type === 'usage')?.usage, {
+    inputTokens: 100,
+    cacheReadTokens: 0,
+    outputTokens: 15,
+    reasoningTokens: 5,
+    totalTokens: 115,
+  })
+
+  // 2) Single-hop initial_input_tokens preserves cache split; invalid follow-up never erases earlier initial_input_tokens.
+  const singleStep = await run([
+    created,
+    event('interaction.status_update', { status: 'in_progress', usage: { initial_input_tokens: 120, total_input_tokens: 120, total_cached_tokens: 80 } }),
+    start(0, 'model_output'), delta(0, 'text', { text: 'OK' }), stop(0),
+    done('completed', { initial_input_tokens: null, total_input_tokens: 120, total_cached_tokens: 80, total_output_tokens: 10, total_thought_tokens: 2, total_tokens: 132 }),
+  ])
+  assert.deepEqual(singleStep.chunks.find(c => c.type === 'usage')?.usage, {
+    inputTokens: 40,
+    cacheReadTokens: 80,
+    outputTokens: 12,
+    reasoningTokens: 2,
+    totalTokens: 132,
+  })
+
+  // 3) Outbound Interactions top-level tools canonicalize parameter key order deterministically and preserve array order.
+  const paramsA = {
+    type: 'object',
+    required: ['z', 'a'],
+    properties: {
+      z: { description: 'last', type: 'string', enum: ['two', 'one'] },
+      a: { properties: { d: { type: 'boolean' }, b: { type: 'integer' } }, type: 'object' },
+    },
+  }
+  const paramsB = {
+    properties: {
+      a: { type: 'object', properties: { b: { type: 'integer' }, d: { type: 'boolean' } } },
+      z: { enum: ['two', 'one'], type: 'string', description: 'last' },
+    },
+    required: ['z', 'a'],
+    type: 'object',
+  }
+  const snapA = JSON.stringify(paramsA)
+  const reqA = await buildInteractionRequest(
+    { provider: 'google-vertex-argon', model: 'gemini-4-carbon-google', maxTokens: 1024, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], tools: [{ name: 'mcp_a', description: 'd', parameters: paramsA }] },
+    { route: 'google-generative-ai' },
+  )
+  const reqB = await buildInteractionRequest(
+    { provider: 'google-vertex-argon', model: 'gemini-4-carbon-google', maxTokens: 1024, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], tools: [{ name: 'mcp_a', description: 'd', parameters: paramsB }] },
+    { route: 'google-generative-ai' },
+  )
+  assert.equal(reqA.model, 'gemini-4-carbon')
+  assert.equal(JSON.stringify(reqA.tools), JSON.stringify(reqB.tools))
+  assert.deepEqual(Object.keys(reqA.tools[0].parameters), ['properties', 'required', 'type'])
+  assert.deepEqual(Object.keys(reqA.tools[0].parameters.properties), ['a', 'z'])
+  assert.deepEqual(reqA.tools[0].parameters.required, ['z', 'a'])
+  assert.deepEqual(reqA.tools[0].parameters.properties.z.enum, ['two', 'one'])
+  assert.equal(JSON.stringify(paramsA), snapA, 'must not mutate caller tool parameters')
+
+  // 4) Legacy Argon model in buildInteractionRequest auto-routes to gemini-4-carbon, as does omitted model.
+  const legacyReq = await buildInteractionRequest(
+    { provider: 'google-vertex-argon', model: 'gemini-4-argon-google', maxTokens: 1024, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] },
+    { route: 'google-generative-ai' },
+  )
+  assert.equal(legacyReq.model, 'gemini-4-carbon')
+  const omittedReq = await buildInteractionRequest(
+    { provider: 'google-vertex-argon', maxTokens: 1024, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] },
+    { route: 'google-vertex' },
+  )
+  assert.equal(omittedReq.model, 'gemini-4-carbon')
+})
+

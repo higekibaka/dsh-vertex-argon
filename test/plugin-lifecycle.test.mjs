@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {shared} from '../runtime.js'
 import * as plugin from '../index.js'
-import {PROVIDER,MODEL,resolveConfigValues,ensureGemini4ApiClientPatch,installGemini4PiAiPatch} from '../adapter.js'
+import {PROVIDER,MODEL,CARBON_MODEL,resolveConfigValues,ensureGemini4ApiClientPatch,installGemini4PiAiPatch} from '../adapter.js'
 import {LONG_DECODE_SYMBOL} from '../generate-content.js'
 const {Context}=await shared('@deepseek-ai/cordis')
 const {default:LlmRuntime}=await shared('@deepseek-ai/dsh-llm')
@@ -25,9 +25,14 @@ test('real Cordis activation/disposal preserves host services and removes adapte
    assert.ok(ctx.llm.listProviders().some(x=>x.id===PROVIDER))
    assert.equal(typeof ctx.get('vertexArgonDiagnostics')?.queryInteraction,'function')
    assert.equal((await ctx.get('vertexArgonDiagnostics').listRequests({sessionId:'fixture-session'})).ok,true)
-   const models=await ctx.llm.listModels(PROVIDER);assert.ok(models.some(x=>x.id===MODEL))
-   const prepared=await ctx.llm.prepareCall({provider:PROVIDER,model:MODEL})
+   const models=await ctx.llm.listModels(PROVIDER)
+   assert.ok(models.some(x=>x.id===CARBON_MODEL))
+   assert.equal(models.some(x=>x.id===MODEL),false)
+   const prepared=await ctx.llm.prepareCall({provider:PROVIDER,model:CARBON_MODEL})
    assert.equal(prepared.config.maxTokens,917504)
+   // Legacy Argon sessions still prepare cleanly via Carbon auto-routing without appearing in picker.
+   const legacyPrepared=await ctx.llm.prepareCall({provider:PROVIDER,model:MODEL})
+   assert.equal(legacyPrepared.config.maxTokens,917504)
    await fiber.dispose()
    assert.ok(!ctx.llm.listProviders().some(x=>x.id===PROVIDER))
    assert.equal(PiAiAdapter.prototype.current,current)

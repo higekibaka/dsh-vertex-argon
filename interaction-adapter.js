@@ -24,7 +24,7 @@ export function assertInteractionOptions(options, cfg, route) {
     if (resolvedReasoning.errorType === 'conflict') {
       throw new Error('Conflicting reasoning and reasoningEffort options in Interactions request.')
     }
-    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Argon requires low, medium, or high thinking.')
+    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
   }
   const level = resolvedReasoning.level
   if (cfg.interactionsBackground && !cfg.allowInteractionStorage) throw new Error('Background Interactions requires explicit cloud-storage consent in Gemini 4 Adapter settings.')
@@ -40,15 +40,17 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
     const signal = options.signal ? AbortSignal.any([options.signal, requestController.signal]) : requestController.signal
     let tracker, durable, claim, logicalIdentity, complete = false, usage, firstInput, firstCached, hopIndex = 0, activeHopIndex = 0
     let finalOutcome = 'incomplete', finalError, exitReason = 'consumer-abandoned'
-    let originalPromptClosed = false, firstModelOutputStopped = false, pendingBackoffMs = 0
+    let originalPromptClosed = false, firstModelOutputStopped = false, hasAuthoritativeInitialInput = false, pendingBackoffMs = 0
     let nextCreateTrigger = 'interaction-create'
     const modelOutputs = new Set()
+    const isNonNegInt = v => Number.isSafeInteger(v) && v >= 0
     const resetObservedUsage = () => {
       usage = undefined
       firstInput = undefined
       firstCached = undefined
       originalPromptClosed = false
       firstModelOutputStopped = false
+      hasAuthoritativeInitialInput = false
       modelOutputs.clear()
     }
     const captureObservedSnapshot = () => ({
@@ -56,6 +58,7 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
       firstCached,
       firstModelOutputStopped,
       originalPromptClosed,
+      hasAuthoritativeInitialInput,
       modelOutputs: [...modelOutputs],
       committedUsage: usage ? { ...usage } : undefined,
     })
@@ -65,6 +68,7 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
       firstCached = snap.firstCached
       firstModelOutputStopped = snap.firstModelOutputStopped
       originalPromptClosed = snap.originalPromptClosed
+      hasAuthoritativeInitialInput = Boolean(snap.hasAuthoritativeInitialInput)
       modelOutputs.clear()
       for (const idx of snap.modelOutputs) modelOutputs.add(idx)
       usage = snap.committedUsage ? { ...snap.committedUsage } : undefined
@@ -83,16 +87,40 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
       }
       const u = event.interaction?.usage ?? event.usage ?? event.metadata?.total_usage
       if (u && typeof u === 'object') {
+        const prevInitial = isNonNegInt(usage?.initial_input_tokens) ? usage.initial_input_tokens : undefined
         usage = { ...usage, ...u }
-        // The first-hop watermark is only captured before the original prompt
-        // output closes; later 64K hops report cumulative inputs that must never
-        // overwrite it. A single-hop reply without model_output keeps it open.
-        if (!originalPromptClosed) {
+        if (prevInitial !== undefined && !isNonNegInt(usage.initial_input_tokens)) {
+          usage.initial_input_tokens = prevInitial
+        }
+        const hasInitial = isNonNegInt(u.initial_input_tokens)
+        const hasTotalInput = isNonNegInt(u.total_input_tokens)
+        const hasTotalCached = isNonNegInt(u.total_cached_tokens)
+        if (hasInitial) {
+          // Official usage.initial_input_tokens is authoritative for the first-hop
+          // input watermark even when originalPromptClosed is already true (e.g.,
+          // multi-hop long decode emitting usage only on the terminal event).
+          firstInput = u.initial_input_tokens
+          hasAuthoritativeInitialInput = true
+          const isCumulativeMultiStep = originalPromptClosed || (hasTotalInput && u.total_input_tokens > u.initial_input_tokens)
+          if (hasTotalCached && u.total_cached_tokens === 0) {
+            if (firstCached === undefined || !isCumulativeMultiStep) firstCached = 0
+          } else if (!isCumulativeMultiStep) {
+            if (hasTotalCached && u.total_cached_tokens <= firstInput) firstCached = u.total_cached_tokens
+            else if (firstCached === undefined) {
+              firstCached = isNonNegInt(usage.total_cached_tokens) && usage.total_cached_tokens <= firstInput ? usage.total_cached_tokens : 0
+            }
+          } else if (firstCached !== undefined && firstCached > firstInput) {
+            firstCached = undefined
+          }
+        } else if (!originalPromptClosed && !hasAuthoritativeInitialInput) {
+          // The first-hop watermark is only captured before the original prompt
+          // output closes; later 64K hops report cumulative inputs that must never
+          // overwrite it. A single-hop reply without model_output keeps it open.
           // A legitimate zero input watermark is still a first-hop observation.
-          if (Number.isSafeInteger(u.total_input_tokens) && u.total_input_tokens >= 0) firstInput = u.total_input_tokens
+          if (hasTotalInput) firstInput = u.total_input_tokens
           if (firstInput !== undefined) {
-            if (Number.isSafeInteger(u.total_cached_tokens) && u.total_cached_tokens >= 0) firstCached = u.total_cached_tokens
-            else if (firstCached === undefined) firstCached = usage.total_cached_tokens ?? 0
+            if (hasTotalCached) firstCached = u.total_cached_tokens
+            else if (firstCached === undefined) firstCached = isNonNegInt(usage.total_cached_tokens) ? usage.total_cached_tokens : 0
           }
         }
       }
@@ -112,19 +140,20 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
       // Without one, later hops report cumulative inputs and a single-hop reply
       // may report output tokens alone: an unknown input stays unknown instead of
       // being recorded as a known zero.
-      const knownInitialInput = firstInput !== undefined ? firstInput + (usage?.total_tool_use_tokens ?? 0) : undefined
-      const knownInitialCache = firstInput !== undefined ? (firstCached ?? 0) : undefined
+      const toolUse = safeCount(usage?.total_tool_use_tokens)
+      const knownInitialInput = firstInput !== undefined ? firstInput + toolUse : undefined
+      const knownInitialCache = firstInput !== undefined ? firstCached : undefined
       tracker?.recordTokenUsage({
         reportedInputTokens: knownInitialInput,
         reportedCacheTokens: knownInitialCache,
         outputTokens: usage?.total_output_tokens,
         thoughtsTokens: usage?.total_thought_tokens,
-        totalTokens: knownInitialInput !== undefined && usage ? knownInitialInput + (usage.total_output_tokens ?? 0) + (usage.total_thought_tokens ?? 0) + unattributedNonInputTokens() : undefined,
+        totalTokens: knownInitialInput !== undefined && usage ? knownInitialInput + safeCount(usage.total_output_tokens) + safeCount(usage.total_thought_tokens) + unattributedNonInputTokens() : undefined,
         billedOutputTokens: usage?.total_output_tokens,
         billedThoughtsTokens: usage?.total_thought_tokens,
-        billedToolTokens: usage?.total_tool_use_tokens ?? 0,
+        billedToolTokens: toolUse,
         billedPromptTokens: usage?.total_input_tokens,
-        billedCachedTokens: usage?.total_cached_tokens ?? 0,
+        billedCachedTokens: safeCount(usage?.total_cached_tokens),
         billedTotalTokens: usage?.total_tokens,
       })
     }
@@ -283,8 +312,12 @@ export function createInteractionsHandler({ ctx, GoogleGenAI, resolveSecret, get
           // single-hop input may be yielded: a fabricated zero would silently
           // understate the context. The observed values survive in billed fields.
           if (firstInput !== undefined) {
-            const output = (usage?.total_output_tokens ?? 0) + (usage?.total_thought_tokens ?? 0)
-            yield { ...chunk, usage: { ...chunk.usage, inputTokens: Math.max(0, firstInput - (firstCached ?? 0)) + (usage?.total_tool_use_tokens ?? 0), cacheReadTokens: firstCached ?? 0, outputTokens: output, reasoningTokens: usage?.total_thought_tokens ?? 0, totalTokens: firstInput + output + (usage?.total_tool_use_tokens ?? 0) + unattributedNonInputTokens() } }
+            const outputTokensCount = safeCount(usage?.total_output_tokens)
+            const thoughtTokensCount = safeCount(usage?.total_thought_tokens)
+            const toolUseTokensCount = safeCount(usage?.total_tool_use_tokens)
+            const output = outputTokensCount + thoughtTokensCount
+            const effectiveCache = firstCached ?? 0
+            yield { ...chunk, usage: { ...chunk.usage, inputTokens: Math.max(0, firstInput - effectiveCache) + toolUseTokensCount, cacheReadTokens: effectiveCache, outputTokens: output, reasoningTokens: thoughtTokensCount, totalTokens: firstInput + output + toolUseTokensCount + unattributedNonInputTokens() } }
           }
           continue
         }

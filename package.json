@@ -1,7 +1,7 @@
 {
   "name": "dsh-vertex-argon",
-  "version": "2.5.0",
-  "description": "Gemini 4 Adapter for DSH: official Vertex AI & Gemini API channels (Argon, Carbon, Hydrogen & Neon), resilient long decode, explicit service tiers, and request diagnostics.",
+  "version": "2.6.0",
+  "description": "Gemini 4 Adapter for DSH: official Vertex AI & Gemini API channels (6 active models: Carbon, Hydrogen & Neon; deprecated Argon auto-routes to Carbon), resilient long decode, explicit service tiers, and request diagnostics.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -64,7 +64,6 @@
     "dsh-plugin",
     "vertex-ai",
     "gemini",
-    "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",

@@ -19,27 +19,30 @@ const ALLOWED_REPLAY_STEP_TYPES = new Set([
 const MEDIA_CONTENT_TYPES = new Set(['image', 'audio', 'document', 'video'])
 
 export const OFFICIAL_GEMINI4_MODEL_RE = /^(?:models\/)?(gemini-4-(argon|carbon|hydrogen|neon))(-google)?$/i
-export const DEFAULT_OFFICIAL_MODEL = 'gemini-4-argon'
+export const DEFAULT_OFFICIAL_MODEL = 'gemini-4-carbon'
 export function resolveOfficialGemini4Model(modelId) {
   if (typeof modelId !== 'string') return null
   const match = OFFICIAL_GEMINI4_MODEL_RE.exec(modelId)
   if (!match) return null
-  const upstreamModel = match[1].toLowerCase()
+  const requestedModel = match[1].toLowerCase()
   const family = match[2].toLowerCase()
   const isGoogleApi = Boolean(match[3])
+  const deprecated = family === 'argon'
+  const upstreamModel = deprecated ? DEFAULT_OFFICIAL_MODEL : requestedModel
   return {
-    canonicalId: `${upstreamModel}${isGoogleApi ? '-google' : ''}`,
+    canonicalId: `${requestedModel}${isGoogleApi ? '-google' : ''}`,
     upstreamModel,
     family,
     isGoogleApi,
     supportsXhigh: family === 'hydrogen' || family === 'neon',
+    deprecated,
   }
 }
-/** Gemini API 官方直连模型判定（Argon、Carbon、Hydrogen 与 Neon，支持可选 models/ 前缀）。 */
+/** Gemini API 官方直连模型判定（活跃 Carbon、Hydrogen、Neon 及已弃用 Argon 兼容路由，支持可选 models/ 前缀）。 */
 export function isGoogleApiModel(modelId) {
   return resolveOfficialGemini4Model(modelId)?.isGoogleApi ?? false
 }
-/** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值回落默认 Argon，未知非空模型报错。 */
+/** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值及已弃用 Argon 均路由至 Carbon，未知非空模型报错。 */
 export function officialUpstreamModel(modelId, { createError } = {}) {
   if (modelId === undefined || modelId === null || modelId === '') return DEFAULT_OFFICIAL_MODEL
   const resolved = resolveOfficialGemini4Model(modelId)
@@ -215,6 +218,42 @@ function normalizeToolChoice(toolChoice) {
   }
   throw new Error('Invalid Interactions toolChoice option.')
 }
+export function canonicalizeJsonKeys(value, maxDepth = 64) {
+  const limit = Number.isSafeInteger(maxDepth) && maxDepth >= 0 ? maxDepth : 64
+  const ancestors = new Set()
+  const visit = (node, depth) => {
+    if (node === null || typeof node !== 'object') return node
+    if (depth >= limit || ancestors.has(node)) return node
+    if (Array.isArray(node)) {
+      ancestors.add(node)
+      try {
+        const out = new Array(node.length)
+        for (let i = 0; i < node.length; i++) out[i] = visit(node[i], depth + 1)
+        return out
+      } finally {
+        ancestors.delete(node)
+      }
+    }
+    if (!isPlainObject(node)) return node
+    ancestors.add(node)
+    try {
+      const out = {}
+      const keys = Object.keys(node).sort()
+      for (const key of keys) {
+        Object.defineProperty(out, key, {
+          value: visit(node[key], depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      return out
+    } finally {
+      ancestors.delete(node)
+    }
+  }
+  return visit(value, 0)
+}
 function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
   if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
@@ -382,7 +421,7 @@ function serializeInteractionFunctionTool(tool, { serverRetrievalEnabled, retrie
       type: 'function',
       name: tool.name,
       description: tool.description,
-      parameters: tool.parameters === undefined ? undefined : copy(tool.parameters),
+      parameters: tool.parameters === undefined ? undefined : canonicalizeJsonKeys(copy(tool.parameters)),
       ...(shouldDefer ? { defer_loading: true } : {}),
       ...(shortDescription !== undefined ? { short_description: shortDescription } : {}),
     },
@@ -603,7 +642,7 @@ export async function buildInteractionRequest(options, settings = {}) {
   if (resolvedUpstream && resolvedOption && resolvedUpstream.upstreamModel !== resolvedOption.upstreamModel) {
     throw new Error('Conflicting Gemini 4 models in Interactions request.')
   }
-  const upstreamModel = resolvedUpstream?.upstreamModel ?? resolvedOption?.upstreamModel ?? 'gemini-4-argon'
+  const upstreamModel = resolvedUpstream?.upstreamModel ?? resolvedOption?.upstreamModel ?? DEFAULT_OFFICIAL_MODEL
   const resolvedReasoning = resolveGemini4ReasoningLevel(options, upstreamModel, settings.reasoning ?? defaultReasoningForModel(upstreamModel))
   for (const flag of [settings.background, settings.store]) if (flag !== undefined && typeof flag !== 'boolean') throw new Error('Interactions background and storage consent must be booleans.')
   if (!Number.isSafeInteger(rawMax) || rawMax<1 || rawMax>1048576) throw new Error('Invalid Interactions output token budget.')
@@ -612,7 +651,7 @@ export async function buildInteractionRequest(options, settings = {}) {
     if (resolvedReasoning.errorType === 'conflict') {
       throw new Error('Conflicting reasoning and reasoningEffort options in Interactions request.')
     }
-    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Argon requires low, medium, or high thinking.')
+    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
   }
   const level = resolvedReasoning.level
   if (settings.background && !settings.store) throw new Error('Background Interactions requires explicit storage consent.')
@@ -1351,10 +1390,22 @@ export function generateContentHistory(options, defaultModel = options?.model) {
     }
     const replay=message.source?.replayState?.response
     const interactionsReplay=replay?.api===INTERACTIONS_REPLAY_API
+    const sourceResolved=resolveOfficialGemini4Model(message.source?.model)
+    const carbonBackedLegacyArgon=Boolean(targetModel)&&!interactionsReplay&&
+      message.source?.provider===targetProvider&&
+      Boolean(sourceResolved?.deprecated)&&
+      (sourceResolved.isGoogleApi?'gemini-4-carbon-google':'gemini-4-carbon')===targetModel&&
+      replay!==undefined&&replay!==null&&
+      replay.provider===targetProvider&&
+      replay.model===targetModel
+    const effectiveSourceModel=carbonBackedLegacyArgon?targetModel:message.source?.model
     // 只降级带推理块或工具调用的跨模型历史；纯文本消息仍由签名桥按 !same 自行剥离独立签名。
+    // 若旧 Argon 会话内刚产生的回合已由 Carbon 实际生成（replay.model === targetModel），
+    // 则把 outbound source.model 对齐到 targetModel 以保持 pi-ai 原生签名与工具循环连续性；
+    // 真正升级前的旧 Argon 历史（replay.model !== targetModel 或无 replay）仍按跨模型安全降级。
     const crossModel=Boolean(targetModel)&&(
       message.source?.provider!==targetProvider||
-      message.source?.model!==targetModel||
+      effectiveSourceModel!==targetModel||
       (replay!==undefined&&replay!==null&&(replay.provider!==targetProvider||replay.model!==targetModel))
     )&&message.content.some(block=>block?.type==='reasoning'||block?.type==='tool-call')
     const pollutedText=message.content.some(block=>block?.type==='text'&&hasPollutedAssistantText(block.text))
@@ -1370,6 +1421,10 @@ export function generateContentHistory(options, defaultModel = options?.model) {
         }
         if(matchIndex!==-1)claimedToolIndices.add(matchIndex)
       }
+      if(carbonBackedLegacyArgon){
+        changed=true
+        return {...message,source:{...message.source,model:targetModel}}
+      }
       return message
     }
     if(!interactionsReplay&&!crossModel&&pollutedText){
@@ -1383,7 +1438,11 @@ export function generateContentHistory(options, defaultModel = options?.model) {
           }
           if(matchIndex!==-1)claimedToolIndices.add(matchIndex)
         }
-        return {...message,content:message.content.map(block=>block?.type==='text'&&hasPollutedAssistantText(block.text)?{...block,text:scrubPollutedAssistantText(block.text)||'[Previous model reasoning omitted when switching protocols.]'}:block)}
+        return {
+          ...message,
+          ...(carbonBackedLegacyArgon?{source:{...message.source,model:targetModel}}:{}),
+          content:message.content.map(block=>block?.type==='text'&&hasPollutedAssistantText(block.text)?{...block,text:scrubPollutedAssistantText(block.text)||'[Previous model reasoning omitted when switching protocols.]'}:block),
+        }
       }
       if(!hasCalls){
         const cleaned=message.content.map(block=>{

@@ -211,15 +211,19 @@ test('gate matrix: four Gemini API models (models/ prefix, case) declare in-hist
 test('adapter getProfiles/resolveModel/prepareCall declare both in-history fields, keep them on off, and invalidate cache on every gate input', async () => {
   const cfg = baseCfg({ interactionsToolRetrieval: 'explicit' })
   const adapter = createArgonAdapter(ctx, () => cfg)
-  const check = async (model, expected, label = '') => {
+  const check = async (model, expected, label = '', expectInProfiles = true) => {
     const resolved = await adapter.resolveModel(PROVIDER, model)
     const prepared = await adapter.prepareCall(PROVIDER, model)
     const profileModel = adapter.inner.current().profiles.get(PROVIDER).piProvider.getModels().find(m => m.id === model)
-    assert.ok(profileModel, 'getProfiles must expose ' + model)
+    if (expectInProfiles) {
+      assert.ok(profileModel, 'getProfiles must expose ' + model)
+    } else {
+      assert.equal(profileModel, undefined, 'getProfiles must exclude deprecated ' + model)
+    }
     const surfaces = [
       ['resolveModel', resolved],
       ['prepareCall', prepared.model],
-      ['getProfiles', profileModel],
+      ...(expectInProfiles ? [['getProfiles', profileModel]] : []),
     ]
     for (const [surface, value] of surfaces) {
       if (expected) {
@@ -232,37 +236,42 @@ test('adapter getProfiles/resolveModel/prepareCall declare both in-history field
     }
   }
 
-  for (const model of [GOOGLE_API_MODEL, GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, GOOGLE_API_NEON_MODEL]) {
-    await check(model, true, 'explicit')
+  for (const model of [GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, GOOGLE_API_NEON_MODEL]) {
+    await check(model, true, 'explicit', true)
   }
-  for (const model of [MODEL, CARBON_MODEL, HYDROGEN_MODEL, NEON_MODEL]) {
-    await check(model, false, 'vertex')
+  await check(GOOGLE_API_MODEL, true, 'explicit-legacy', false)
+  for (const model of [CARBON_MODEL, HYDROGEN_MODEL, NEON_MODEL]) {
+    await check(model, false, 'vertex', true)
   }
+  await check(MODEL, false, 'vertex-legacy', false)
 
   // off only disables server tool_search; the native mid-conversation capability stays declared.
   cfg.interactionsToolRetrieval = 'off'
-  for (const model of [GOOGLE_API_MODEL, GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, GOOGLE_API_NEON_MODEL]) {
-    await check(model, true, 'off')
+  for (const model of [GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, GOOGLE_API_NEON_MODEL]) {
+    await check(model, true, 'off', true)
   }
-  for (const model of [MODEL, NEON_MODEL]) {
-    await check(model, false, 'off-vertex')
+  await check(GOOGLE_API_MODEL, true, 'off-legacy', false)
+  for (const model of [CARBON_MODEL, NEON_MODEL]) {
+    await check(model, false, 'off-vertex', true)
   }
+  await check(MODEL, false, 'off-vertex-legacy', false)
 
   cfg.interactionsToolRetrieval = 'explicit'
   cfg.googleProtocol = 'generate-content'
-  for (const model of [GOOGLE_API_MODEL, GOOGLE_API_NEON_MODEL]) {
-    await check(model, false, 'generate-content')
+  for (const model of [GOOGLE_API_CARBON_MODEL, GOOGLE_API_NEON_MODEL]) {
+    await check(model, false, 'generate-content', true)
   }
+  await check(GOOGLE_API_MODEL, false, 'generate-content-legacy', false)
 
   cfg.googleProtocol = 'interactions'
   cfg.routes = { ...allRoutes, googleBaseUrl: 'https://generativelanguage.googleapis.com/v1/interactions' }
-  for (const model of [GOOGLE_API_MODEL, GOOGLE_API_NEON_MODEL]) {
-    await check(model, false, 'explicit-v1-price')
+  for (const model of [GOOGLE_API_CARBON_MODEL, GOOGLE_API_NEON_MODEL]) {
+    await check(model, false, 'explicit-v1-price', true)
   }
+  await check(GOOGLE_API_MODEL, false, 'explicit-v1-price-legacy', false)
   cfg.routes = allRoutes
-  for (const model of [GOOGLE_API_MODEL]) {
-    await check(model, true, 'restored')
-  }
+  await check(GOOGLE_API_CARBON_MODEL, true, 'restored', true)
+  await check(GOOGLE_API_MODEL, true, 'restored-legacy', false)
 })
 
 test('off mode keeps system_input but emits zero tool_search, defer_loading and short_description', async () => {
@@ -1236,5 +1245,55 @@ test('Layer 1 (complete toolHistory): an unparseable native tool_search must not
   )
   assert.deepEqual(addedNames(systemInputs(req)[0]), ['mcp__tail'])
   assertNoDanglingSystemInput(req, 'Layer 1 unparseable search')
+})
+
+test('mid-conversation system_input added_tools canonicalizes parameter keys deterministically without altering array order', async () => {
+  const bash = TOOL('bash')
+  const makeMcp = shuffled => ({
+    name: 'mcp__dynamic',
+    description: 'Dynamic MCP tool',
+    parameters: shuffled
+      ? {
+          properties: {
+            beta: { enum: ['second', 'first'], type: 'string', description: 'b' },
+            alpha: { type: 'object', properties: { y: { type: 'number' }, x: { type: 'boolean' } } },
+          },
+          required: ['beta', 'alpha'],
+          type: 'object',
+        }
+      : {
+          type: 'object',
+          required: ['beta', 'alpha'],
+          properties: {
+            alpha: { properties: { x: { type: 'boolean' }, y: { type: 'number' } }, type: 'object' },
+            beta: { description: 'b', type: 'string', enum: ['second', 'first'] },
+          },
+        },
+  })
+  const buildWith = shuffled => {
+    const mcp = makeMcp(shuffled)
+    const devAdd = dev('dev-add', [{ type: 'tool-addition', toolName: 'mcp__dynamic' }])
+    return buildInteractionRequest(
+      {
+        provider: PROVIDER,
+        model: GOOGLE_API_CARBON_MODEL,
+        maxTokens: 1024,
+        messages: [user('turn 1'), asst('ok'), devAdd, user('turn 2')],
+        tools: [bash, mcp],
+        toolHistory: { tools: [bash], updates: [{ messageId: 'dev-add', additions: [mcp] }] },
+      },
+      { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+    )
+  }
+  const req1 = await buildWith(false)
+  const req2 = await buildWith(true)
+  const added1 = systemInputs(req1)[0].added_tools[0]
+  const added2 = systemInputs(req2)[0].added_tools[0]
+  assert.equal(JSON.stringify(added1), JSON.stringify(added2))
+  assert.deepEqual(Object.keys(added1.parameters), ['properties', 'required', 'type'])
+  assert.deepEqual(Object.keys(added1.parameters.properties), ['alpha', 'beta'])
+  assert.deepEqual(Object.keys(added1.parameters.properties.alpha.properties), ['x', 'y'])
+  assert.deepEqual(added1.parameters.required, ['beta', 'alpha'])
+  assert.deepEqual(added1.parameters.properties.beta.enum, ['second', 'first'])
 })
 

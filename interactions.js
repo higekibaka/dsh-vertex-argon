@@ -129,9 +129,21 @@ function validateMediaContent(block, contextLabel) {
 }
 
 function usageOf(raw) {
-  const count = k => Number.isSafeInteger(raw?.[k]) && raw[k] >= 0 ? raw[k] : 0
-  const cached = count('total_cached_tokens'), input = count('total_input_tokens'), output = count('total_output_tokens'), thoughts = count('total_thought_tokens'), tool = count('total_tool_use_tokens')
-  return { inputTokens: Math.max(0, input - cached) + tool, cacheReadTokens: cached, outputTokens: output + thoughts, reasoningTokens: thoughts, totalTokens: count('total_tokens') || (input + output + thoughts + tool) }
+  const valid = k => Number.isSafeInteger(raw?.[k]) && raw[k] >= 0
+  const count = k => valid(k) ? raw[k] : 0
+  const hasInitial = valid('initial_input_tokens')
+  const hasTotalInput = valid('total_input_tokens')
+  const input = hasInitial ? raw.initial_input_tokens : count('total_input_tokens')
+  const isCumulative = hasInitial && hasTotalInput && raw.total_input_tokens > raw.initial_input_tokens
+  const rawCached = count('total_cached_tokens')
+  const cached = isCumulative ? 0 : (hasInitial ? Math.min(rawCached, input) : rawCached)
+  const output = count('total_output_tokens'), thoughts = count('total_thought_tokens'), tool = count('total_tool_use_tokens')
+  const reportedInput = hasTotalInput ? raw.total_input_tokens : input
+  const unattributed = valid('total_tokens') ? Math.max(0, (raw.total_tokens - reportedInput) - (output + thoughts + tool)) : 0
+  const totalTokens = hasInitial && isCumulative
+    ? (input + output + thoughts + tool + unattributed)
+    : (count('total_tokens') || (input + output + thoughts + tool))
+  return { inputTokens: Math.max(0, input - cached) + tool, cacheReadTokens: cached, outputTokens: output + thoughts, reasoningTokens: thoughts, totalTokens }
 }
 
 function closeIterator(iterator) {
@@ -276,8 +288,14 @@ export async function* streamInteractions(options, settings) {
       let u
       try { u = JSON.parse(JSON.stringify(raw)) } catch { throw protocolError('Malformed Interactions usage payload.') }
       if (!validObject(u)) return
+      const prevInitial = Number.isSafeInteger(usage?.initial_input_tokens) && usage.initial_input_tokens >= 0
+        ? usage.initial_input_tokens
+        : undefined
       const before = (usage?.total_output_tokens ?? 0) + (usage?.total_thought_tokens ?? 0)
       usage = { ...usage, ...u }
+      if (prevInitial !== undefined && !(Number.isSafeInteger(usage.initial_input_tokens) && usage.initial_input_tokens >= 0)) {
+        usage.initial_input_tokens = prevInitial
+      }
       if ((usage.total_output_tokens ?? 0) + (usage.total_thought_tokens ?? 0) > before) progressVersion++
     }
   }

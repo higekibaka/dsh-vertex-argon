@@ -24,7 +24,7 @@ const stubFetch=async(input,init)=>{
  return sse(interactionEvents)
 }
 const test=(name,fn)=>nodeTest(name,async(...args)=>{globalThis.fetch=stubFetch;try{return await fn(...args)}finally{globalThis.fetch=hostFetch}})
-for(const [model,route,expectedUpstream]of [[GOOGLE_API_MODEL,'google-generative-ai','gemini-4-argon'],[MODEL,'google-vertex','gemini-4-argon'],[GOOGLE_API_CARBON_MODEL,'google-generative-ai','gemini-4-carbon'],[CARBON_MODEL,'google-vertex','gemini-4-carbon'],[GOOGLE_API_HYDROGEN_MODEL,'google-generative-ai','gemini-4-hydrogen'],[HYDROGEN_MODEL,'google-vertex','gemini-4-hydrogen'],[GOOGLE_API_NEON_MODEL,'google-generative-ai','gemini-4-neon'],[NEON_MODEL,'google-vertex','gemini-4-neon']])test(route+' ('+model+'): selected Interactions reaches its exact endpoint through prepared DSH calls',async()=>{
+for(const [model,route,expectedUpstream]of [[GOOGLE_API_MODEL,'google-generative-ai','gemini-4-carbon'],[MODEL,'google-vertex','gemini-4-carbon'],[GOOGLE_API_CARBON_MODEL,'google-generative-ai','gemini-4-carbon'],[CARBON_MODEL,'google-vertex','gemini-4-carbon'],[GOOGLE_API_HYDROGEN_MODEL,'google-generative-ai','gemini-4-hydrogen'],[HYDROGEN_MODEL,'google-vertex','gemini-4-hydrogen'],[GOOGLE_API_NEON_MODEL,'google-generative-ai','gemini-4-neon'],[NEON_MODEL,'google-vertex','gemini-4-neon']])test(route+' ('+model+'): selected Interactions reaches its exact endpoint through prepared DSH calls',async()=>{
  const config=cfg();config.googleProtocol='interactions';config.vertexProtocol='interactions';let diagnostic
  const adapter=createArgonAdapter(ctx,config,undefined,undefined,d=>diagnostic=d)
  const prepared=await adapter.prepareCall(PROVIDER,model)
@@ -859,5 +859,158 @@ test('P2: onErrorBody ignores non-streaming zombie reconcile probes and cancel e
     responder = prevResponder
     await hub.close()
     await responseHub.close()
+  }
+})
+
+test('Interactions honors official usage.initial_input_tokens across multi-hop terminal-only, single-hop, zero, invalid, and snapshot rollback cases', async () => {
+  const prevResponder = responder
+  try {
+    // 1) Multi-hop long decode with NO hop-1 usage; terminal event carries initial_input_tokens alongside cumulative total_input_tokens & total_cached_tokens.
+    let diag1
+    responder = () => sse([
+      { event_type: 'interaction.created', event_id: 'ii-1', interaction: { id: 'remote-ii1', status: 'in_progress' } },
+      { event_type: 'step.start', event_id: 'ii-2', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.delta', event_id: 'ii-3', index: 0, delta: { type: 'text', text: 'Part A' } },
+      { event_type: 'step.stop', event_id: 'ii-4', index: 0 },
+      { event_type: 'step.start', event_id: 'ii-5', index: 1, step: { type: 'model_output' } },
+      { event_type: 'step.delta', event_id: 'ii-6', index: 1, delta: { type: 'text', text: 'Part B' } },
+      { event_type: 'step.stop', event_id: 'ii-7', index: 1 },
+      { event_type: 'interaction.completed', event_id: 'ii-8', interaction: { id: 'remote-ii1', status: 'completed', usage: { initial_input_tokens: 120, total_input_tokens: 270, total_cached_tokens: 180, total_output_tokens: 15, total_thought_tokens: 30, total_tokens: 315 } } },
+    ])
+    const out1 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag1 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.equal(out1.at(-1).reason.kind, 'stop')
+    const u1 = out1.find(c => c.type === 'usage')?.usage
+    assert.deepEqual(u1, { inputTokens: 120, cacheReadTokens: 0, outputTokens: 45, reasoningTokens: 30, totalTokens: 165 })
+    assert.equal(diag1.tokenUsage.reportedInputTokens, 120)
+    assert.equal(diag1.tokenUsage.reportedCacheTokens, null)
+    assert.equal(diag1.tokenUsage.billedPromptTokens, 270)
+    assert.equal(diag1.tokenUsage.billedCachedTokens, 180)
+    assert.equal(diag1.tokenUsage.billedTotalTokens, 315)
+    recordSchema.parse(diag1)
+
+    // 2) Multi-hop terminal-only with initial_input_tokens and total_cached_tokens: 0 -> provably 0 first-hop cache.
+    let diag2
+    responder = () => sse([
+      { event_type: 'interaction.created', event_id: 'z0-1', interaction: { id: 'remote-z0', status: 'in_progress' } },
+      { event_type: 'step.start', event_id: 'z0-2', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.stop', event_id: 'z0-3', index: 0 },
+      { event_type: 'step.start', event_id: 'z0-4', index: 1, step: { type: 'model_output' } },
+      { event_type: 'step.delta', event_id: 'z0-5', index: 1, delta: { type: 'text', text: 'ok' } },
+      { event_type: 'step.stop', event_id: 'z0-6', index: 1 },
+      { event_type: 'interaction.completed', event_id: 'z0-7', interaction: { id: 'remote-z0', status: 'completed', usage: { initial_input_tokens: 120, total_input_tokens: 270, total_cached_tokens: 0, total_output_tokens: 15, total_tokens: 285 } } },
+    ])
+    const out2 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag2 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.equal(out2.at(-1).reason.kind, 'stop')
+    assert.equal(diag2.tokenUsage.reportedInputTokens, 120)
+    assert.equal(diag2.tokenUsage.reportedCacheTokens, 0)
+
+    // 3) Multi-hop where hop 1 observed firstCached: 30, then terminal sends initial_input_tokens + cumulative total_cached_tokens: 160 -> preserves hop-1 cache 30.
+    let diag3
+    responder = () => sse([
+      { event_type: 'interaction.created', interaction: { id: 'remote-h1', status: 'in_progress' } },
+      { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'A' } },
+      { event_type: 'step.stop', index: 0, usage: { total_input_tokens: 100, total_cached_tokens: 30, total_output_tokens: 5 } },
+      { event_type: 'step.start', index: 1, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 1, delta: { type: 'text', text: 'B' } },
+      { event_type: 'step.stop', index: 1 },
+      { event_type: 'interaction.completed', interaction: { id: 'remote-h1', status: 'completed', usage: { initial_input_tokens: 100, total_input_tokens: 250, total_cached_tokens: 160, total_output_tokens: 12, total_thought_tokens: 8, total_tokens: 270 } } },
+    ])
+    const out3 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag3 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    const u3 = out3.find(c => c.type === 'usage')?.usage
+    assert.deepEqual(u3, { inputTokens: 70, cacheReadTokens: 30, outputTokens: 20, reasoningTokens: 8, totalTokens: 120 })
+    assert.equal(diag3.tokenUsage.reportedInputTokens, 100)
+    assert.equal(diag3.tokenUsage.reportedCacheTokens, 30)
+    assert.equal(diag3.tokenUsage.billedPromptTokens, 250)
+    assert.equal(diag3.tokenUsage.billedCachedTokens, 160)
+
+    // 4) Single-hop internal multi-step (!originalPromptClosed) where initial_input_tokens < total_input_tokens (e.g. server tool_search): initial_input_tokens wins and cumulative cache never leaks.
+    let diag4
+    responder = () => sse([
+      { event_type: 'interaction.created', interaction: { id: 'remote-ts', status: 'in_progress' } },
+      { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Done' } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'interaction.completed', interaction: { id: 'remote-ts', status: 'completed', usage: { initial_input_tokens: 100, total_input_tokens: 250, total_cached_tokens: 160, total_output_tokens: 10, total_tokens: 260 } } },
+    ])
+    const out4 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag4 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.deepEqual(out4.find(c => c.type === 'usage')?.usage, { inputTokens: 100, cacheReadTokens: 0, outputTokens: 10, reasoningTokens: 0, totalTokens: 110 })
+    assert.equal(diag4.tokenUsage.reportedInputTokens, 100)
+    assert.equal(diag4.tokenUsage.reportedCacheTokens, null)
+    assert.equal(diag4.tokenUsage.billedPromptTokens, 250)
+
+    // 5) Single-hop where initial_input_tokens === total_input_tokens preserves cache hit split.
+    let diag5
+    responder = () => sse([
+      { event_type: 'interaction.created', interaction: { id: 'remote-sh', status: 'in_progress' } },
+      { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'Done' } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'interaction.completed', interaction: { id: 'remote-sh', status: 'completed', usage: { initial_input_tokens: 120, total_input_tokens: 120, total_cached_tokens: 80, total_output_tokens: 15, total_tokens: 135 } } },
+    ])
+    const out5 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag5 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.deepEqual(out5.find(c => c.type === 'usage')?.usage, { inputTokens: 40, cacheReadTokens: 80, outputTokens: 15, reasoningTokens: 0, totalTokens: 135 })
+    assert.equal(diag5.tokenUsage.reportedInputTokens, 120)
+    assert.equal(diag5.tokenUsage.reportedCacheTokens, 80)
+
+    // 6) Valid zero initial_input_tokens: 0 on multi-hop terminal-only event is accepted as known 0.
+    let diag6
+    responder = () => sse([
+      { event_type: 'interaction.created', interaction: { id: 'remote-zero', status: 'in_progress' } },
+      { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+      { event_type: 'step.stop', index: 0 },
+      { event_type: 'step.start', index: 1, step: { type: 'model_output' } },
+      { event_type: 'step.delta', index: 1, delta: { type: 'text', text: 'ok' } },
+      { event_type: 'step.stop', index: 1 },
+      { event_type: 'interaction.completed', interaction: { id: 'remote-zero', status: 'completed', usage: { initial_input_tokens: 0, total_input_tokens: 50, total_output_tokens: 5, total_tokens: 55 } } },
+    ])
+    const out6 = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diag6 = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.deepEqual(out6.find(c => c.type === 'usage')?.usage, { inputTokens: 0, cacheReadTokens: 0, outputTokens: 5, reasoningTokens: 0, totalTokens: 5 })
+    assert.equal(diag6.tokenUsage.reportedInputTokens, 0)
+
+    // 7) Invalid initial_input_tokens values on multi-hop terminal-only event are ignored (no cumulative leak).
+    for (const badVal of [-1, 1.5, '120', null]) {
+      let diagBad
+      responder = () => sse([
+        { event_type: 'interaction.created', interaction: { id: 'remote-bad', status: 'in_progress' } },
+        { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+        { event_type: 'step.stop', index: 0 },
+        { event_type: 'step.start', index: 1, step: { type: 'model_output' } },
+        { event_type: 'step.delta', index: 1, delta: { type: 'text', text: 'ok' } },
+        { event_type: 'step.stop', index: 1 },
+        { event_type: 'interaction.completed', interaction: { id: 'remote-bad', status: 'completed', usage: { initial_input_tokens: badVal, total_input_tokens: 270, total_output_tokens: 15, total_tokens: 285 } } },
+      ])
+      const outBad = await collect(createArgonAdapter(ctx, cfg(), undefined, undefined, d => diagBad = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+      assert.equal(outBad.some(c => c.type === 'usage'), false, `invalid initial_input_tokens=${String(badVal)} must not leak cumulative total_input_tokens`)
+      assert.equal(diagBad.tokenUsage.reportedInputTokens, null)
+      assert.equal(diagBad.tokenUsage.billedPromptTokens, 270)
+    }
+
+    // 8) Snapshot rollback: unindexed frame sets bogus initial_input_tokens=999 before drop; cursor reconnect restores clean observer state.
+    let attempt = 0
+    let diagSnap
+    responder = entry => {
+      attempt++
+      if (attempt === 1) {
+        return sse([
+          { event_type: 'interaction.created', event_id: 'rb-1', interaction: { id: 'remote-rb', status: 'in_progress' } },
+          { event_type: 'interaction.status_update', status: 'in_progress', usage: { initial_input_tokens: 999, total_input_tokens: 999 } },
+        ])
+      }
+      assert.equal(entry.method, 'GET')
+      return sse([
+        { event_type: 'step.start', event_id: 'rb-2', index: 0, step: { type: 'model_output' } },
+        { event_type: 'step.delta', event_id: 'rb-3', index: 0, delta: { type: 'text', text: 'ok' } },
+        { event_type: 'step.stop', event_id: 'rb-4', index: 0 },
+        { event_type: 'interaction.completed', event_id: 'rb-5', interaction: { id: 'remote-rb', status: 'completed', usage: { total_input_tokens: 80, total_cached_tokens: 20, total_output_tokens: 5, total_tokens: 85 } } },
+      ])
+    }
+    const outSnap = await collect(createArgonAdapter(ctx, { ...cfg(), allowInteractionStorage: true }, undefined, undefined, d => diagSnap = d).stream(req(GOOGLE_API_CARBON_MODEL)))
+    assert.equal(attempt, 2)
+    assert.deepEqual(outSnap.find(c => c.type === 'usage')?.usage, { inputTokens: 60, cacheReadTokens: 20, outputTokens: 5, reasoningTokens: 0, totalTokens: 85 })
+    assert.equal(diagSnap.tokenUsage.reportedInputTokens, 80)
+    assert.equal(diagSnap.tokenUsage.reportedCacheTokens, 20)
+  } finally {
+    responder = prevResponder
   }
 })

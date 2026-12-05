@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createArgonAdapter, PROVIDER, MODEL, GOOGLE_API_MODEL } from '../adapter.js'
+import { createArgonAdapter, PROVIDER, MODEL, GOOGLE_API_MODEL, CARBON_MODEL, GOOGLE_API_CARBON_MODEL } from '../adapter.js'
 import { shared } from '../runtime.js'
 import { createGoogleSignatureBridge } from '../google-signatures.js'
 const { BlockAssembler, createUserMessage, createToolResultMessage } = await shared('@deepseek-ai/dsh-llm')
@@ -30,7 +30,7 @@ async function generation(adapter, model, messages) {
  assert.ok(['stop','tool-calls'].includes(assembler.finish.kind),JSON.stringify(assembler.finish))
  return {message:assembler.message({provider:PROVIDER,model,replayState:assembler.replayState}),chunks}
 }
-for(const model of [GOOGLE_API_MODEL,MODEL])for(const [name,parts]of cases)test(model+': '+name+' survives serialized Session restore and fork at its original position',async()=>{
+for(const model of [GOOGLE_API_CARBON_MODEL,CARBON_MODEL])for(const [name,parts]of cases)test(model+': '+name+' survives serialized Session restore and fork at its original position',async()=>{
  const sent=[];let calls=0
  globalThis.fetch=async(_url,init)=>{sent.push(JSON.parse(init.body));return sse(++calls===1?parts:[{text:'next'}])}
  try {
@@ -77,9 +77,9 @@ test('uncommitted signature tail is discarded on checkpoint reconnect',async()=>
  }
  try{
   const adapter=createArgonAdapter(ctx,config),user=createUserMessage({content:[{type:'text',text:'fixture'}],source:{kind:'user'}})
-  const {message}=await generation(adapter,GOOGLE_API_MODEL,[user])
+  const {message}=await generation(adapter,GOOGLE_API_CARBON_MODEL,[user])
   assert.equal(calls,2);assert.equal(sent[1].continuationToken,'checkpoint')
-  await generation(adapter,GOOGLE_API_MODEL,[user,message,createUserMessage({content:[{type:'text',text:'next'}],source:{kind:'user'}})])
+  await generation(adapter,GOOGLE_API_CARBON_MODEL,[user,message,createUserMessage({content:[{type:'text',text:'next'}],source:{kind:'user'}})])
   assert.deepEqual(sent[2].contents.find(c=>c.role==='model').parts,[{text:'A'},{thoughtSignature:S1},{text:'B'},{thoughtSignature:S3}])
   assert.ok(!JSON.stringify(sent[2]).includes('dshGoogleSignatureOnly'))
  }finally{globalThis.fetch=originalFetch}
@@ -119,9 +119,9 @@ test('snake_case thought_signature survives a serialized restore at its original
  globalThis.fetch=async(_url,init)=>{sent.push(JSON.parse(init.body));return sse(++calls===1?[{text:'A'},{thought_signature:S1}]:[{text:'next'}])}
  try{
   const adapter=createArgonAdapter(ctx,config),user=createUserMessage({content:[{type:'text',text:'fixture'}],source:{kind:'user'}})
-  const {message}=await generation(adapter,GOOGLE_API_MODEL,[user])
+  const {message}=await generation(adapter,GOOGLE_API_CARBON_MODEL,[user])
   assert.equal(message.content.filter(b=>b.type==='text').map(b=>b.text).join(''),'A')
-  await generation(adapter,GOOGLE_API_MODEL,[user,message,createUserMessage({content:[{type:'text',text:'next'}],source:{kind:'user'}})])
+  await generation(adapter,GOOGLE_API_CARBON_MODEL,[user,message,createUserMessage({content:[{type:'text',text:'next'}],source:{kind:'user'}})])
   assert.deepEqual(sent[1].contents.find(c=>c.role==='model').parts,[{text:'A'},{thoughtSignature:S1}])
   assert.ok(!JSON.stringify(sent[1]).includes('thought_signature'))
  }finally{globalThis.fetch=originalFetch}
@@ -138,8 +138,8 @@ for (const [name, wireParts, expected] of [
  globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return sse(++calls === 1 ? wireParts : [{ text: 'next' }]) }
  try {
   const adapter = createArgonAdapter(ctx, config), user = createUserMessage({ content: [{ type: 'text', text: 'fixture' }], source: { kind: 'user' } })
-  const { message } = await generation(adapter, GOOGLE_API_MODEL, [user])
-  await generation(adapter, GOOGLE_API_MODEL, [user, message, createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })])
+  const { message } = await generation(adapter, GOOGLE_API_CARBON_MODEL, [user])
+  await generation(adapter, GOOGLE_API_CARBON_MODEL, [user, message, createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })])
   assert.deepEqual(sent[1].contents.find(c => c.role === 'model').parts, expected)
   assert.ok(!JSON.stringify(sent[1]).includes('thought_signature'))
  } finally { globalThis.fetch = originalFetch }
@@ -151,9 +151,9 @@ test('ordinary empty-text thoughtSignature without standalone codec survives sam
  globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return sse(++calls === 1 ? wireParts : [{ text: 'next' }]) }
  try {
   const adapter = createArgonAdapter(ctx, config), user = createUserMessage({ content: [{ type: 'text', text: 'fixture' }], source: { kind: 'user' } })
-  const { message } = await generation(adapter, GOOGLE_API_MODEL, [user])
+  const { message } = await generation(adapter, GOOGLE_API_CARBON_MODEL, [user])
   const toolResult = createToolResultMessage({ callId: 'call', content: [{ type: 'text', text: 'ok' }], isError: false })
-  await generation(adapter, GOOGLE_API_MODEL, [user, message, toolResult, createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })])
+  await generation(adapter, GOOGLE_API_CARBON_MODEL, [user, message, toolResult, createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } })])
   assert.deepEqual(sent[1].contents.find(c => c.role === 'model').parts, wireParts)
  } finally { globalThis.fetch = originalFetch }
 })
@@ -208,18 +208,18 @@ for (const [label, wireParts] of [
   ['plain text followed by signed empty text part', [{ text: 'A' }, { text: '', thoughtSignature: S1 }]],
   ['same-chunk unsigned text followed by signed text part', [{ text: 'A' }, { text: 'B', thoughtSignature: S1 }]],
   ['same-chunk unsigned thinking followed by signed thinking part', [{ thought: true, text: 'T1' }, { thought: true, text: 'T2', thoughtSignature: S2 }, { text: 'ans' }]],
-]) test(GOOGLE_API_MODEL + ': ' + label + ' preserve 1:1 part boundaries on next turn', async () => {
+]) test(GOOGLE_API_CARBON_MODEL + ': ' + label + ' preserve 1:1 part boundaries on next turn', async () => {
   const sent = []; let calls = 0
   globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return sse(++calls === 1 ? wireParts : [{ text: 'next' }]) }
   try {
     const adapter = createArgonAdapter(ctx, config), session = Session.create('sig-boundary')
     const user = createUserMessage({ content: [{ type: 'text', text: 'turn 1' }], source: { kind: 'user' } })
     session.append('turn/start', { turn: 1 }); session.append('user/message', user, { surfaceOp: 'append' })
-    const { message } = await generation(adapter, GOOGLE_API_MODEL, session.deriveMessages())
+    const { message } = await generation(adapter, GOOGLE_API_CARBON_MODEL, session.deriveMessages())
     session.append('assistant/message', { turn: 1, step: 1, stream: [], message }, { surfaceOp: 'append' })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     const cold = Session.create('sig-boundary-cold', JSON.parse(JSON.stringify(session.snapshotEvents())))
-    await generation(adapter, GOOGLE_API_MODEL, [...cold.deriveMessages(), createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })])
+    await generation(adapter, GOOGLE_API_CARBON_MODEL, [...cold.deriveMessages(), createUserMessage({ content: [{ type: 'text', text: 'turn 2' }], source: { kind: 'user' } })])
     assert.deepEqual(sent[1].contents.find(c => c.role === 'model').parts, wireParts)
   } finally { globalThis.fetch = originalFetch }
 })
@@ -408,7 +408,7 @@ test('same-model parallel toolCalls with signed first call and unsigned second c
     { functionCall: { id: 'call-1', name: 'echo', args: { value: 'a' } }, thoughtSignature: T },
     { functionCall: { id: 'call-2', name: 'echo', args: { value: 'b' } } },
   ]
-  for (const targetModel of [GOOGLE_API_MODEL, MODEL]) {
+  for (const targetModel of [GOOGLE_API_CARBON_MODEL, CARBON_MODEL]) {
     const sent = []; let calls = 0
     globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return sse(++calls === 1 ? wireParts : [{ text: 'done' }]) }
     try {

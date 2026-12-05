@@ -1,9 +1,9 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.5.0）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.0）
 
-- **用户工程版本**：`2.5.0`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.6.0`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.5.0` 为 Gemini Developer API 官方四模型（Argon / Carbon / Hydrogen / Neon）+ Interactions `v1beta` 原生接入 mid-conversation `system_input`（`systemPromptUpdate: 'in-history'`）与 `added_tools` / `removed_tools` 动态工具热插拔（`toolUpdate: 'in-history'`），在保持无状态本地权威历史（不复用 `previous_interaction_id`）前提下锁死顶层 `system_instruction` 与 `tools` 前缀缓存，并同步修复 `degradeToolSearchInputSteps` / `downgradeToolChoiceToAuto` / `generateContentHistory` / `store: true` 流式回放耦合。
-- **验证状态**：2026-12-05 完成 `v2.5.0` 发版前离线全量回归（挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH`：**42 个测试文件，808 项测试，808 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`）与真机端到端 4 幕协议验收（`gemini-4-hydrogen-google` / Interactions `v1beta` / `store: false`，跨 4 轮顶层前缀 100% 字节不变、`cacheReadTokens` `2,949 → 6,686` 命中）。
+- **本轮范围**：`v2.6.0` 完成 Gemini 4 隐式缓存全栈加固与 `gemini-4-argon` 全面弃用——全系 Gemini 4 模型 GenerateContent 出站无条件剥离显式 `cachedContent` / `cached_content`；Interactions 水位统计接入官方 `usage.initial_input_tokens`；双协议出站工具声明确定性 JSON Schema 键序规范化（`canonicalizeJsonKeys`）；Inspector Debug 纯前端展示缓存命中率（含 12 列 hop 轨迹）；活跃目录精简为 6 模型（Carbon / Hydrogen / Neon × Vertex AI / Gemini API），旧 `gemini-4-argon` 调用平滑自动路由至 `gemini-4-carbon` 并保持 GenerateContent 升级后回合签名与工具连续性。
+- **验证状态**：2026-12-06 完成 `v2.6.0` 离线全量回归（挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH`：**42 个测试文件，825 项测试，825 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`）、跨模型家族（Claude Opus 5.5 High）两轮独立只读复核，以及本地打包安装至桌面 Profile 后的真机端到端实时验收（全绿）。
 
 ## 1. 生产文件边界
 
@@ -28,13 +28,13 @@
 
 执行入口：`npm test`；必须在 [offline-guard.mjs](<../../test/offline-guard.mjs>) 下运行，并由 [host-loader.mjs](<../../test/host-loader.mjs>) 复用已有依赖。禁止真实外网，不安装依赖。以下为覆盖范围，实际执行结果见下方：
 
-- **双官方通道与密钥隔离**：八模型 ID（Argon / Carbon / Hydrogen / Neon × Vertex / Gemini API）注册、配置热更新、密钥轮换、两协议请求实际地址与鉴权；Gemini API 与 Vertex 之间不泄漏凭据。
+- **双官方通道与密钥隔离**：六活跃模型 ID（Carbon / Hydrogen / Neon × Vertex / Gemini API）注册、`gemini-4-argon` 废弃移除选择器且历史调用自动兼容路由至 `gemini-4-carbon`、全系 GenerateContent 无条件剥离显式 `cachedContent` / `cached_content`、出站工具声明规范 JSON Schema 键序排序、配置热更新、密钥轮换、两协议请求实际地址与鉴权；Gemini API 与 Vertex 之间不泄漏凭据。
 - **流内错误与退避**：HTTP 200 错误帧、响应头/Google details/消息延时解析、`200ms` 余量、超过 `60s` 立即失败。
 - **阶段超时**：首包/思考/转换 `180s`、可见流 `120s`；测试用毫秒覆盖验证阻塞连接、迭代、JSON 解析、逐跳清理、用户取消及消费方暂停。
 - **安全重试与恢复**：零已交付无 token 的 `retry-initial` 至多 3 次重试，关闭 `longDecode` 仍有效；已交付无 token 不重试；已有检查点尾段回滚；首检查点前实时交付。
 - **仅思考 STOP**：最多一次 `thinking-dropout-heal`；有 token 续写、无 token 回放思考及签名后追加指定续答请求；安全拦截不自愈。
-- **诊断与存储**：请求级 11 Token 字段、每 hop 五 Token 字段；旧记录读兼容、新记录写严格，不重写旧磁盘；输入水位与累计用量分开。
-- **Inspector**：Debug 请求列表/摘要/11 列轨迹/响应分页/完整 JSON；删除范围概览调用和权限依赖；Operations 权限、范围切换与异步竞态、全局锁释放确认；按 `route` 显示官方通道名。
+- **诊断与存储**：请求级 11 Token 字段、每 hop 五 Token 字段；Interactions 接受 `usage.initial_input_tokens` 权威/兜底首跳上下文水位；旧记录读兼容、新记录写严格，不重写旧磁盘；输入水位与累计用量分开。
+- **Inspector**：Debug 请求列表/摘要/12 列轨迹（含纯前端计算的缓存命中率与逐跳命中率，不修改持久化 Schema）/响应分页/完整 JSON；删除范围概览调用和权限依赖；Operations 权限、范围切换与异步竞态、全局锁释放确认；按 `route` 显示官方通道名。
 - **工具与云端查询**：只保留 `list`、`detail`、`response`、`query`、`query-response`；本地会话隔离；已知云端 ID 查询不生成、不取消、不执行工具，仍仅 Google/Vertex。
 - **既有回归**：Interactions 后台状态与恢复、签名回放、结构化输出、真实宿主控制器与组件生命周期、发布白名单。
 
@@ -103,6 +103,14 @@
     - **Scene 3（Turn 3 `function_result` + 绝对尾部 `developer` 规则 · E2 防 `400` 兜底）**：HTTP `200`（2.67s），顶层 `system_instruction` 与 `tools` 仍 100% 字节一致，尾部规则自动降级为 `<system-reminder>` `user_input`（零 `400`），模型正确消化工单回执并输出 `[TAIL_SAFE_OK]`，`cacheReadTokens: 3,116`。
     - **Scene 4（Turn 4 历史 `system_input` 回放 + 初始延迟工具 `argon_inspect` 检索）**：HTTP `200`（2.65s），顶层 `system_instruction` 与 `tools` 仍 100% 字节一致，服务端走 `tool_search_call` → `tool_search_result` 检出并调用 `argon_inspect({"action":"list"})`，`cacheReadTokens: 6,686`。
     - **另附协议探针核验**：同日对 `v1beta/interactions`（`store: false`）执行 11 项协议边界探针，实证 `gemini-4-argon` 同获 HTTP `200` 支持、验证 `function_result` 后悬空 `system_input`（E2）与顶层/`added_tools` 重复声明（E5）确为 `HTTP 400`。
+- **2026-12-06 `v2.6.0` 发版补记（Gemini 4 隐式缓存全栈加固、Inspector 命中率展示与 `gemini-4-argon` 全面弃用）**：
+  - **变更范围**：（a）全系 Gemini 4 模型 GenerateContent 无条件剥离显式 `cachedContent` / `cached_content`；（b）Interactions 接入 `usage.initial_input_tokens` 权威/兜底首跳上下文水位；（c）Interactions（顶层 `tools` + `system_input.added_tools`）与 GenerateContent 出站工具声明确定性规范 JSON Schema 键序排序（`canonicalizeJsonKeys`，含 `properties` 键序）；（d）Inspector Debug 纯前端缓存命中率展示（请求摘要、水位与 12 列 hop 轨迹）及 `gemini-4-argon` 全面废弃（活跃目录精简为 6 模型，宿主仅配置 `gemini-4-argon` 时自动启用同通道 Carbon，旧 Argon 调用自动路由至 `gemini-4-carbon` 并在 GenerateContent 保留 Carbon 生成回合的原生签名与工具连续性，保留包名/路由 ID/工具名/存储域不变）。详细条目见 [CHANGELOG.md](<../../CHANGELOG.md>) 的 `[2.6.0] - 2026-12-06` 节。
+  - **独立跨家族只读复核与离线全量回归（2026-12-05 / 2026-12-06，离线零外网，挂载本机既有 React `19.2.0` `NODE_PATH`，`--test-isolation=none`）**：**42 个测试文件，825 项测试，825 通过，0 失败，0 跳过**（后端 33 个文件 692 项 + UI 与发布工作流 9 个文件 133 项）；`git diff --check` 退出码 `0`。
+  - **本地打包安装与真机端到端实时验收（2026-12-06，Asia/Shanghai，用户授权实机验收）**：通过 `pnpm pack` 生成 35 项白名单归档 `dsh-vertex-argon-2.6.0.tgz` 并经 `dsh plugin --profile desktop add` 装入桌面 Profile（`package.json` JSON 语义与 11 个核心生产文件 SHA-256 与源码仓 100% 一致），直接加载已安装模块直连真实 `https://generativelanguage.googleapis.com` 完成 4 幕实测：
+    - **Scene 1（6 模型目录与旧 Argon 原生配置兼容）**：仅含 `gemini-4-argon` 的纯 Google 原生配置经 `listModels('google-vertex-argon')` 自动启用 `['gemini-4-carbon-google']`，无 `gemini-4-argon` / `gemini-4-argon-google` 残留、无误回退 Vertex。
+    - **Scene 2a（Carbon GenerateContent 无条件剥离显式缓存 + Schema 规范键序）**：向 `gemini-4-carbon-google` 注入顶层/`config`/`extraBody` 伪 `cachedContent`/`cached_content` 与乱序工具参数 `{ z_code, a_code }`，实测出站全部剥离、`parametersJsonSchema.properties` 规范为 `['a_code', 'z_code']`（`required` 数组顺序保持 `['z_code', 'a_code']`），真实上游返回 HTTP `200`（`OK_CARBON`）。
+    - **Scene 2b（旧 `gemini-4-argon-google` 自动路由 Carbon 两轮工具循环保真）**：Turn 1 自动路由至 `gemini-4-carbon` 并触发 `lookup_badge({"badge_id":"B-42"})`；Turn 2 模拟真实 DSH 宿主 `BlockAssembler` 与 `source.model = 'gemini-4-argon-google'` + `replayState.response.model = 'gemini-4-carbon-google'` 续传工具回执，真实上游 HTTP `200`，出站 `contents` 100% 保留原生 `functionCall` 与 `thoughtSignature`（零文本降级），模型准确回复 `VERIFIED_GOLD`。
+    - **Scene 3 & 4（Interactions `v1beta` 乱序工具 Schema 隐式缓存命中 + `initial_input_tokens` 实证 + UI 命中率计算）**：对 `gemini-4-hydrogen-google`（`store: false`）交替传入乱序工具参数键，实测出站 `tools` JSON 100% 字节一致；真实 SSE `interaction.completed` 返回 `initial_input_tokens: 9144`、`total_input_tokens: 9144`、`total_cached_tokens: 7095`（精确符合 Gemini 4 的 2,050-token 尾部重算窗口，`9144 - 7095 = 2049`），适配器诊断准确落账 `reportedCacheTokens: 7095 / reportedInputTokens: 9144`，对应 `client.js` 命中率展示 `77.6%`。
 - **发布清单预检（上一轮，当时未生成发布包）**：`npm pack --dry-run --json --ignore-scripts --cache .tmp/npm-cache` 退出码 0，清单 32 个文件；不包含退休模块、测试、工程缓存或宣传视频。仅预检，未生成发布包、安装或发布。
 - **差异检查**：`git diff --check` 退出码 0；保留用户原有版本/兼容范围改动及未跟踪的宣传视频内容。
 - **工具定义开销**：同一真实宿主首轮组装测试的固定估算由 542 降至 503 tokens（减少 39）；这不是 Google CountTokens 测量。

@@ -13,12 +13,13 @@ import {
   officialUpstreamModel as resolveOfficialUpstreamModel,
   resolveGemini4ReasoningLevel,
   defaultReasoningForModel,
+  canonicalizeJsonKeys,
   TOOL_RETRIEVAL_MODES,
   DEFAULT_TOOL_RETRIEVAL_MODE,
   supportsInteractionsMidConvoUpdate,
   supportsInteractionsToolRetrieval,
 } from './interactions-input.js'
-export { isGoogleApiModel, TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsMidConvoUpdate, supportsInteractionsToolRetrieval } from './interactions-input.js'
+export { isGoogleApiModel, canonicalizeJsonKeys, TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsMidConvoUpdate, supportsInteractionsToolRetrieval } from './interactions-input.js'
 import { createGoogleSignatureBridge } from './google-signatures.js'
 import { createInteractionQuery } from './interaction-query.js'
 import { interactionsEndpoint, inferInteractionsApiVersion } from './interaction-transport.js'
@@ -36,7 +37,9 @@ const { GoogleGenAI } = await shared('@google/genai')
 
 export const PROVIDER = 'google-vertex-argon'
 export const NATIVE_PROVIDER = 'google-vertex'
+/** @deprecated Gemini 4 Argon is deprecated; retained for backward-compatible alias routing to Carbon. */
 export const MODEL = 'gemini-4-argon'
+/** @deprecated Gemini 4 Argon (Gemini API) is deprecated; retained for backward-compatible alias routing to Carbon. */
 export const GOOGLE_API_MODEL = 'gemini-4-argon-google'
 export const CARBON_MODEL = 'gemini-4-carbon'
 export const GOOGLE_API_CARBON_MODEL = 'gemini-4-carbon-google'
@@ -44,7 +47,7 @@ export const HYDROGEN_MODEL = 'gemini-4-hydrogen'
 export const GOOGLE_API_HYDROGEN_MODEL = 'gemini-4-hydrogen-google'
 export const NEON_MODEL = 'gemini-4-neon'
 export const GOOGLE_API_NEON_MODEL = 'gemini-4-neon-google'
-/** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值回落默认 Argon，未知非空模型报错。 */
+/** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值与已弃用 Argon 均路由至 Carbon，未知非空模型报错。 */
 export function officialUpstreamModel(modelId) {
   return resolveOfficialUpstreamModel(modelId, {
     createError: (message, code) => new LlmError(message, code),
@@ -75,7 +78,7 @@ export function isNeonModel(modelId) {
   return resolveOfficialGemini4Model(modelId)?.family === 'neon'
 }
 
-/** 判断模型是否支持 xhigh 第四档思考及对应无显式缓存限制（Hydrogen 与 Neon）。 */
+/** 判断模型是否支持 xhigh 第四档思考（Hydrogen 与 Neon）。 */
 export function supportsXhighReasoning(modelId) {
   return resolveOfficialGemini4Model(modelId)?.supportsXhigh ?? false
 }
@@ -102,12 +105,12 @@ function validateExplicitReasoningFields(options, modelId, fallback = 'medium') 
   if (!result.ok) {
     if (result.errorType === 'conflict') {
       throw new LlmError(
-        `Model ${modelId ?? MODEL} received conflicting reasoning (${result.reasoning}) and reasoningEffort (${result.reasoningEffort}).`,
+        `Model ${modelId ?? CARBON_MODEL} received conflicting reasoning (${result.reasoning}) and reasoningEffort (${result.reasoningEffort}).`,
         'INVALID_REQUEST',
       )
     }
     throw new LlmError(
-      `Model ${modelId ?? MODEL} does not support reasoning effort "${String(result.effort)}".`,
+      `Model ${modelId ?? CARBON_MODEL} does not support reasoning effort "${String(result.effort)}".`,
       'UNSUPPORTED_REASONING_EFFORT',
     )
   }
@@ -138,21 +141,33 @@ export function syncGemini4ReasoningOptions(options, modelId = options?.model) {
   return { ...options, reasoning: result.level, reasoningEffort: result.level }
 }
 
-function pinPreparedOptions(options, expectedProvider, expectedModel) {
+function mapLegacyArgonAlias(provider, model) {
+  if (provider !== PROVIDER) return model
+  const resolved = resolveOfficialGemini4Model(model)
+  if (!resolved?.deprecated) return model
+  return resolved.isGoogleApi ? GOOGLE_API_CARBON_MODEL : CARBON_MODEL
+}
+
+function pinPreparedOptions(options, expectedProvider, expectedModel, canonicalTargetModel = expectedModel) {
   assertPlainRequestOptions(options)
   if (expectedProvider !== undefined && options.provider !== undefined && options.provider !== expectedProvider) {
     throw new LlmError('Prepared stream provider mismatch.', 'INVALID_REQUEST')
   }
-  if (expectedModel !== undefined && options.model !== undefined && options.model !== expectedModel) {
+  if (
+    expectedModel !== undefined &&
+    options.model !== undefined &&
+    options.model !== expectedModel &&
+    options.model !== canonicalTargetModel
+  ) {
     throw new LlmError('Prepared stream model mismatch.', 'INVALID_REQUEST')
   }
-  return expectedProvider !== undefined && expectedModel !== undefined
-    ? { ...options, provider: expectedProvider, model: expectedModel }
+  return expectedProvider !== undefined && canonicalTargetModel !== undefined
+    ? { ...options, provider: expectedProvider, model: canonicalTargetModel }
     : options
 }
-function preparePinnedStreamOptions(options, expectedProvider, expectedModel) {
-  const pinned = pinPreparedOptions(options, expectedProvider, expectedModel)
-  const targetModel = pinned.model ?? expectedModel
+function preparePinnedStreamOptions(options, expectedProvider, expectedModel, canonicalTargetModel = expectedModel) {
+  const pinned = pinPreparedOptions(options, expectedProvider, expectedModel, canonicalTargetModel)
+  const targetModel = pinned.model ?? canonicalTargetModel
   validateExplicitReasoningFields(pinned, targetModel)
   return syncGemini4ReasoningOptions(pinned, targetModel)
 }
@@ -175,23 +190,25 @@ function googleKeyEnvironment(value) {
 
 export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
   if (explicitRoutes && typeof explicitRoutes === 'object') {
-    const hasVertexCarbon = Boolean(explicitRoutes.hasVertexCarbon)
-    const hasGoogleCarbon = Boolean(explicitRoutes.hasGoogleCarbon)
     const hasVertexHydrogen = Boolean(explicitRoutes.hasVertexHydrogen)
     const hasGoogleHydrogen = Boolean(explicitRoutes.hasGoogleHydrogen)
     const hasVertexNeon = Boolean(explicitRoutes.hasVertexNeon)
     const hasGoogleNeon = Boolean(explicitRoutes.hasGoogleNeon)
-    const hasVertexArgon = explicitRoutes.hasVertexArgon !== undefined
-      ? Boolean(explicitRoutes.hasVertexArgon)
-      : explicitRoutes.hasVertex !== false
-    const hasGoogleArgon = explicitRoutes.hasGoogleArgon !== undefined
-      ? Boolean(explicitRoutes.hasGoogleArgon)
-      : Boolean(explicitRoutes.hasGoogle)
+    const hasExplicitVertexModel =
+      explicitRoutes.hasVertexCarbon !== undefined || hasVertexHydrogen || hasVertexNeon
+    const hasVertexCarbon = explicitRoutes.hasVertexCarbon !== undefined
+      ? Boolean(explicitRoutes.hasVertexCarbon)
+      : (explicitRoutes.hasVertexArgon === true
+          ? true
+          : (explicitRoutes.hasVertex !== undefined
+              ? Boolean(explicitRoutes.hasVertex)
+              : !hasExplicitVertexModel))
+    const hasGoogleCarbon = explicitRoutes.hasGoogleCarbon !== undefined
+      ? Boolean(explicitRoutes.hasGoogleCarbon)
+      : (explicitRoutes.hasGoogleArgon === true || Boolean(explicitRoutes.hasGoogle))
     return {
-      hasVertex: hasVertexArgon || hasVertexCarbon || hasVertexHydrogen || hasVertexNeon,
-      hasGoogle: hasGoogleArgon || hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon,
-      hasVertexArgon,
-      hasGoogleArgon,
+      hasVertex: hasVertexCarbon || hasVertexHydrogen || hasVertexNeon,
+      hasGoogle: hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon,
       hasVertexCarbon,
       hasGoogleCarbon,
       hasVertexHydrogen,
@@ -213,22 +230,20 @@ export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
       const hasModel = (list, re) => Array.isArray(list) && list.some(m => re.test(String(readVal(m?.id) ?? '')))
       const googleModels = readVal(googleCfg?.models)
       const vertexModels = readVal(vertexCfg?.models)
-      const hasGoogleArgon = hasModel(googleModels, /^(?:models\/)?gemini-4-argon$/i)
-      const hasVertexArgon = hasModel(vertexModels, /^(?:models\/)?gemini-4-argon$/i)
-      const hasGoogleCarbon = hasModel(googleModels, /^(?:models\/)?gemini-4-carbon$/i)
-      const hasVertexCarbon = hasModel(vertexModels, /^(?:models\/)?gemini-4-carbon$/i)
+      // Legacy gemini-4-argon entries in native host config enable same-route Carbon
+      // without re-registering deprecated Argon in getProfiles().
+      const hasGoogleCarbon = hasModel(googleModels, /^(?:models\/)?gemini-4-(?:carbon|argon)$/i)
+      const hasVertexCarbon = hasModel(vertexModels, /^(?:models\/)?gemini-4-(?:carbon|argon)$/i)
       const hasGoogleHydrogen = hasModel(googleModels, /^(?:models\/)?gemini-4-hydrogen$/i)
       const hasVertexHydrogen = hasModel(vertexModels, /^(?:models\/)?gemini-4-hydrogen$/i)
       const hasGoogleNeon = hasModel(googleModels, /^(?:models\/)?gemini-4-neon$/i)
       const hasVertexNeon = hasModel(vertexModels, /^(?:models\/)?gemini-4-neon$/i)
-      const hasGoogle = hasGoogleArgon || hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon
-      const hasVertex = hasVertexArgon || hasVertexCarbon || hasVertexHydrogen || hasVertexNeon || !hasGoogle
+      const hasGoogle = hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon
+      const hasVertex = hasVertexCarbon || hasVertexHydrogen || hasVertexNeon || !hasGoogle
       return {
         hasVertex,
         hasGoogle,
-        hasVertexArgon: hasVertexArgon || (!hasGoogle && !hasVertexCarbon && !hasVertexHydrogen && !hasVertexNeon),
-        hasGoogleArgon,
-        hasVertexCarbon,
+        hasVertexCarbon: hasVertexCarbon || (!hasGoogle && !hasVertexHydrogen && !hasVertexNeon),
         hasGoogleCarbon,
         hasVertexHydrogen,
         hasGoogleHydrogen,
@@ -243,9 +258,7 @@ export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
   return {
     hasVertex: true,
     hasGoogle: false,
-    hasVertexArgon: true,
-    hasGoogleArgon: false,
-    hasVertexCarbon: false,
+    hasVertexCarbon: true,
     hasGoogleCarbon: false,
     hasVertexHydrogen: false,
     hasGoogleHydrogen: false,
@@ -450,19 +463,17 @@ const EXTRA_BODY_STRIPPED_KEYS = [
   'frequency_penalty',
   'presencePenalty',
   'presence_penalty',
+  'cachedContent',
+  'cached_content',
 ]
 
-function sanitizeGemini4ExtraBody(extraBody, stripExplicitCache) {
+function sanitizeGemini4ExtraBody(extraBody) {
   if (extraBody === undefined) return extraBody
   if (!isPlainObjectRecord(extraBody)) {
     throw new LlmError('Gemini 4 httpOptions.extraBody must be a plain object.', 'INVALID_REQUEST')
   }
   const cleanExtraBody = { ...extraBody }
   for (const key of EXTRA_BODY_STRIPPED_KEYS) delete cleanExtraBody[key]
-  if (stripExplicitCache) {
-    delete cleanExtraBody.cachedContent
-    delete cleanExtraBody.cached_content
-  }
   for (const cfgKey of ['generationConfig', 'generation_config']) {
     if (!Object.hasOwn(cleanExtraBody, cfgKey) || cleanExtraBody[cfgKey] === undefined) continue
     if (!isPlainObjectRecord(cleanExtraBody[cfgKey])) {
@@ -470,13 +481,32 @@ function sanitizeGemini4ExtraBody(extraBody, stripExplicitCache) {
     }
     const sub = { ...cleanExtraBody[cfgKey] }
     for (const key of EXTRA_BODY_STRIPPED_KEYS) delete sub[key]
-    if (stripExplicitCache) {
-      delete sub.cachedContent
-      delete sub.cached_content
-    }
     cleanExtraBody[cfgKey] = sub
   }
   return cleanExtraBody
+}
+
+function canonicalizeGenerateContentTools(tools) {
+  if (!Array.isArray(tools)) return tools
+  return tools.map(tool => {
+    if (!tool || typeof tool !== 'object' || Array.isArray(tool) || !Array.isArray(tool.functionDeclarations)) {
+      return tool
+    }
+    return {
+      ...tool,
+      functionDeclarations: tool.functionDeclarations.map(decl => {
+        if (!decl || typeof decl !== 'object' || Array.isArray(decl)) return decl
+        const hasParams = Object.hasOwn(decl, 'parameters') && decl.parameters !== undefined
+        const hasParamsSchema = Object.hasOwn(decl, 'parametersJsonSchema') && decl.parametersJsonSchema !== undefined
+        if (!hasParams && !hasParamsSchema) return decl
+        return {
+          ...decl,
+          ...(hasParams ? { parameters: canonicalizeJsonKeys(decl.parameters) } : {}),
+          ...(hasParamsSchema ? { parametersJsonSchema: canonicalizeJsonKeys(decl.parametersJsonSchema) } : {}),
+        }
+      }),
+    }
+  })
 }
 
 function assertOutboundMaxOutputTokens(body, cleanConfig, extraBody, ceiling) {
@@ -650,14 +680,13 @@ export function gemini4StreamSimple(
   if (!isGemini4ApiClientPatched()) ensureGemini4ApiClientPatch()
   const fallback = defaultLevel ?? defaultReasoningForModel(requestModel?.id)
   const modelId = requestModel?.id
-  const supportsXhigh = supportsXhighReasoning(modelId)
   const { level: rawLevel } = validateExplicitReasoningFields(options, modelId, fallback)
   const hasMapped = requestModel?.thinkingLevelMap && Object.prototype.hasOwnProperty.call(requestModel.thinkingLevelMap, rawLevel)
   const mapped = hasMapped ? requestModel.thinkingLevelMap[rawLevel] : rawLevel
   const level = typeof mapped === 'string' ? mapped.toLowerCase() : null
   if (!level || !levelsForModel(modelId).includes(level)) {
     throw new LlmError(
-      `Model ${modelId ?? MODEL} does not support reasoning effort "${rawLevel}".`,
+      `Model ${modelId ?? CARBON_MODEL} does not support reasoning effort "${rawLevel}".`,
       'UNSUPPORTED_REASONING_EFFORT',
     )
   }
@@ -706,17 +735,26 @@ export function gemini4StreamSimple(
         body = signatures.restorePayload(body)
         if (structuredOutput) body = structuredOutput.generateContent(body)
         body = injectGenerateContentFileSlices(body, { sessionId: options.sessionId, requestModel, sliceContext })
-        // Gemini 4 Hydrogen / Neon 官方不支持显式缓存（cachedContents），残留字段会被上游拒绝。
-        if (supportsXhigh) {
-          delete body.cachedContent
-          delete body.cached_content
-        }
+        // Gemini 4 全系模型统一采用隐式缓存，官方不支持显式缓存（cachedContents），残留字段会被上游拒绝。
+        delete body.cachedContent
+        delete body.cached_content
         delete body.reasoningEffort
         delete body.reasoning_effort
-        const { temperature: _t, topP: _tp, topK: _tk, candidateCount: _cc, frequencyPenalty: _fp, presencePenalty: _pp, reasoningEffort: _reBody, reasoning_effort: _reSnake, ...cleanConfig } = body.config
-        if (supportsXhigh) {
-          delete cleanConfig.cachedContent
-          delete cleanConfig.cached_content
+        const {
+          temperature: _t,
+          topP: _tp,
+          topK: _tk,
+          candidateCount: _cc,
+          frequencyPenalty: _fp,
+          presencePenalty: _pp,
+          reasoningEffort: _reBody,
+          reasoning_effort: _reSnake,
+          cachedContent: _ccBody,
+          cached_content: _ccSnake,
+          ...cleanConfig
+        } = body.config
+        if (Array.isArray(cleanConfig.tools)) {
+          cleanConfig.tools = canonicalizeGenerateContentTools(cleanConfig.tools)
         }
         const prevHttpOptions =
           cleanConfig.httpOptions && typeof cleanConfig.httpOptions === 'object' && !Array.isArray(cleanConfig.httpOptions)
@@ -724,7 +762,7 @@ export function gemini4StreamSimple(
             : {}
         const sanitizedHttpOptions = { ...prevHttpOptions }
         if (Object.hasOwn(prevHttpOptions, 'extraBody') && prevHttpOptions.extraBody !== undefined) {
-          sanitizedHttpOptions.extraBody = sanitizeGemini4ExtraBody(prevHttpOptions.extraBody, supportsXhigh)
+          sanitizedHttpOptions.extraBody = sanitizeGemini4ExtraBody(prevHttpOptions.extraBody)
         }
         assertOutboundMaxOutputTokens(body, cleanConfig, sanitizedHttpOptions.extraBody, outboundCeiling)
         const resolvedPayloadMax = cleanConfig.maxOutputTokens !== undefined
@@ -854,9 +892,10 @@ export function installGemini4PiAiPatch(recordDiagnostic, configInput = {}, resp
     const dispatchGemini4 = (requestModel, context, options = {}) => {
       const activeOwner = currentOwner()
       const cfg = resolveConfigValues(activeOwner?.configInput)
+      const upstreamId = resolveOfficialGemini4Model(requestModel?.id)?.upstreamModel ?? requestModel.id
       return gemini4StreamSimple(
         (m, c, o) => origStream.call(piProvider, m, c, o), requestModel, context, options,
-        defaultReasoning, requestModel.id, cfg.longDecode, activeOwner?.recordDiagnostic,
+        defaultReasoning, upstreamId, cfg.longDecode, activeOwner?.recordDiagnostic,
         resolveServicePolicy(cfg, requestModel.api, 'generate-content'),
         { responseHub: activeOwner?.responseHub, retainRawResponses: cfg.retainRawResponses },
       )
@@ -1161,70 +1200,78 @@ export class ArgonAdapter extends LlmAdapter {
   }
   providerInfo(provider) { return this.inner.providerInfo(provider) }
   providerRetryPolicy(provider) { return this.inner.providerRetryPolicy(provider) }
-  imageRequestPricing(provider, model) { return this.inner.imageRequestPricing?.(provider, model) }
+  imageRequestPricing(provider, model) {
+    return this.inner.imageRequestPricing?.(provider, mapLegacyArgonAlias(provider, model))
+  }
   imageRequestTarget(provider, model, image) {
+    const targetModel = mapLegacyArgonAlias(provider, model)
     const cfg = this.configSnapshot?.()
-    const protocol = isGoogleApiModel(model) ? cfg?.googleProtocol : cfg?.vertexProtocol
+    const protocol = isGoogleApiModel(targetModel) ? cfg?.googleProtocol : cfg?.vertexProtocol
     if (provider === PROVIDER && protocol === 'interactions' && this.interactionHandler) return interactionImageRequestTarget(image)
-    return this.inner.imageRequestTarget(provider, model, image)
+    return this.inner.imageRequestTarget(provider, targetModel, image)
   }
   async listModels(provider) {
     if (!this.isVisible()) return []
     return this.inner.listModels(provider)
   }
   async resolveModel(provider, model, signal) {
-    const resolved = await this.inner.resolveModel(provider, model, signal)
+    const targetModel = mapLegacyArgonAlias(provider, model)
+    const resolved = await this.inner.resolveModel(provider, targetModel, signal)
     const cfg = this.configSnapshot?.()
-    const route = isGoogleApiModel(model) ? 'google-generative-ai' : 'google-vertex'
+    const route = isGoogleApiModel(targetModel) ? 'google-generative-ai' : 'google-vertex'
     const protocol = route === 'google-generative-ai' ? cfg?.googleProtocol : cfg?.vertexProtocol
     const apiVersion = interactionsApiVersionForRoute(route, cfg?.routes)
-    if (provider === PROVIDER && supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })) {
-      return { ...resolved, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
+    const base = targetModel !== model ? { ...resolved, id: model } : resolved
+    if (provider === PROVIDER && supportsInteractionsMidConvoUpdate({ model: targetModel, route, protocol, apiVersion })) {
+      return { ...base, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
     }
-    return resolved
+    return base
   }
   async prepareCall(provider, model, signal) {
     const cfg = this.configSnapshot?.()
-    const googleApi = isGoogleApiModel(model)
+    const targetModel = mapLegacyArgonAlias(provider, model)
+    const googleApi = isGoogleApiModel(targetModel)
     const route = googleApi ? 'google-generative-ai' : 'google-vertex'
     const protocol = googleApi ? cfg?.googleProtocol : cfg?.vertexProtocol
     if (provider === PROVIDER && cfg) resolveServicePolicy(cfg, route, protocol)
-    const prepared = await this.inner.prepareCall(provider, model, signal)
+    const prepared = await this.inner.prepareCall(provider, targetModel, signal)
+    const basePreparedModel = targetModel !== model ? { ...prepared.model, id: model } : prepared.model
     const resolvedModel = provider === PROVIDER
-      ? (this.inner.current?.()?.models?.getModel?.(provider, model) ?? (cfg ? { provider, id: model, [MAX_TOKENS_CEILING]: cfg.explicitMaxTokensCap } : undefined))
+      ? (this.inner.current?.()?.models?.getModel?.(provider, targetModel) ?? (cfg ? { provider, id: targetModel, [MAX_TOKENS_CEILING]: cfg.explicitMaxTokensCap } : undefined))
       : undefined
     if (provider === PROVIDER && protocol === 'interactions' && this.interactionHandler) {
       const apiVersion = interactionsApiVersionForRoute(route, cfg?.routes)
-      const midConvoSupported = supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })
+      const midConvoSupported = supportsInteractionsMidConvoUpdate({ model: targetModel, route, protocol, apiVersion })
       const preparedModel = midConvoSupported
-        ? { ...prepared.model, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
-        : prepared.model
+        ? { ...basePreparedModel, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
+        : basePreparedModel
       return {
         model: preparedModel,
         stream: options => {
-          const pinned = pinPreparedOptions(options, provider, model)
+          const pinned = pinPreparedOptions(options, provider, model, targetModel)
           assertGemini4MaxTokens(pinned, resolvedModel, cfg?.longDecode)
-          const defaultReasoning = cfg?.hasExplicitReasoning === false ? defaultReasoningForModel(model) : (cfg?.reasoning ?? defaultReasoningForModel(model))
-          const check = resolveGemini4ReasoningLevel(pinned, model, defaultReasoning)
+          const defaultReasoning = cfg?.hasExplicitReasoning === false ? defaultReasoningForModel(targetModel) : (cfg?.reasoning ?? defaultReasoningForModel(targetModel))
+          const check = resolveGemini4ReasoningLevel(pinned, targetModel, defaultReasoning)
           if (!check.ok) {
             const message = check.errorType === 'conflict'
               ? 'Conflicting reasoning and reasoningEffort options in Interactions request.'
-              : (check.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Argon requires low, medium, or high thinking.')
+              : (check.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
             const code = check.errorType === 'conflict' ? 'INVALID_REQUEST' : 'UNSUPPORTED_REASONING_EFFORT'
             return (async function* () {
               yield { type: 'finish', reason: { kind: 'error', failure: { code, message } } }
             })()
           }
-          return this.interactionHandler(syncGemini4ReasoningOptions(pinned, model), cfg)
+          return this.interactionHandler(syncGemini4ReasoningOptions(pinned, targetModel), cfg)
         },
       }
     }
     return {
       ...prepared,
+      model: basePreparedModel,
       stream: options => {
-        const pinned = preparePinnedStreamOptions(options, provider, model)
+        const pinned = preparePinnedStreamOptions(options, provider, model, targetModel)
         if (provider === PROVIDER) assertGemini4MaxTokens(pinned, resolvedModel, cfg?.longDecode)
-        return prepared.stream(generateContentHistory(pinned, model))
+        return prepared.stream(generateContentHistory(pinned, targetModel))
       },
     }
   }
@@ -1294,8 +1341,6 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       filesApi: cfg.allowGeminiFilesApi,
       v: detected.hasVertex,
       g: detected.hasGoogle,
-      va: detected.hasVertexArgon,
-      ga: detected.hasGoogleArgon,
       vc: detected.hasVertexCarbon,
       gc: detected.hasGoogleCarbon,
       vh: detected.hasVertexHydrogen,
@@ -1334,21 +1379,6 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       },
     }
     const models = []
-    if (detected.hasVertexArgon ?? detected.hasVertex) {
-      models.push({
-        id: MODEL,
-        name: detected.hasGoogle ? 'Gemini 4 Argon (Vertex AI)' : 'Gemini 4 Argon',
-        provider: PROVIDER,
-        api: 'google-vertex',
-        baseUrl: detected.vertexBaseUrl || 'https://{location}-aiplatform.googleapis.com',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...DEFAULT_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
     if (detected.hasVertexCarbon) {
       models.push({
         id: CARBON_MODEL,
@@ -1391,21 +1421,6 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
         contextWindow: cfg.contextWindow,
         maxTokens: cfg.maxTokens,
         thinkingLevelMap: { ...HYDROGEN_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasGoogleArgon ?? detected.hasGoogle) {
-      models.push({
-        id: GOOGLE_API_MODEL,
-        name: 'Gemini 4 Argon (Gemini API)',
-        provider: PROVIDER,
-        api: 'google-generative-ai',
-        baseUrl: detected.googleBaseUrl || 'https://generativelanguage.googleapis.com/v1beta',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...DEFAULT_THINKING_MAP },
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       })
     }

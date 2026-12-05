@@ -770,9 +770,10 @@ test('Interactions Tool Retrieval defaults to explicit, switches cleanly across 
     assert.ok(hint,'tool retrieval hint must render')
     const hintText=hint.children.join('')
     assert.equal(hintText,r.dictionary.toolRetrievalHint)
-    for(const token of ['Gemini API','Interactions','v1beta','Argon','Carbon','Hydrogen','Neon','in-history','tool_search','Vertex AI','/v1/interactions','400']){
+    for(const token of ['Gemini API','Interactions','v1beta','Carbon','Hydrogen','Neon','in-history','tool_search','Vertex AI','/v1/interactions','400']){
       assert.ok(hintText.includes(token),`${language} hint must mention ${token}`)
     }
+    assert.equal(hintText.includes('Argon'),false,`${language} hint must not claim Argon is an active model`)
     assert.equal(hintText.includes('addition-only'),false,`${language} hint must not keep the stale addition-only wording`)
 
     for(const mode of ['off','auto','explicit']){
@@ -899,4 +900,40 @@ test('插件详情页仅传 view=page 时闭包仍提供 form 与 t，并可写�
     await toggle.props.onClick()
     assert.deepEqual(r.writes.at(-1), ['showInModelPicker', false])
   } finally { await r.close() }
+})
+
+test('UI copy, locales, and package metadata advertise 6 active models and note deprecated Argon auto-routing', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const zhLocale = JSON.parse(await readFile(new URL('../locale/zh.json', import.meta.url), 'utf8'))
+  const enLocale = JSON.parse(await readFile(new URL('../locale/en.json', import.meta.url), 'utf8'))
+
+  assert.equal(manifest.name, 'dsh-vertex-argon')
+  assert.match(manifest.version, /^\d+\.\d+\.\d+(?:[-+].+)?$/)
+  assert.equal(manifest.keywords.includes('gemini-4-argon'), false, 'deprecated gemini-4-argon must not stay in active keywords')
+  for (const kw of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']) assert.ok(manifest.keywords.includes(kw), kw)
+  assert.match(manifest.description, /6 active models.*Carbon.*Hydrogen.*Neon/i)
+  assert.match(manifest.description, /deprecated Argon auto-routes to Carbon/i)
+
+  assert.match(zhLocale.meta.description, /Carbon.*Hydrogen.*Neon.*六/)
+  assert.match(zhLocale.meta.description, /已废弃.*gemini-4-argon.*Carbon/)
+  assert.match(enLocale.meta.description, /6 active models.*Carbon.*Hydrogen.*Neon/i)
+  assert.match(enLocale.meta.description, /deprecated gemini-4-argon auto-routes to Carbon/i)
+
+  for (const language of ['zh', 'en']) {
+    const r = render({}, true, { language })
+    try {
+      const d = r.dictionary
+      assert.equal(d.subtitle.includes('Argon'), false, `${language} subtitle must not list Argon as active`)
+      for (const token of ['Carbon', 'Hydrogen', 'Neon', '6']) assert.ok(d.subtitle.includes(token), `${language} subtitle missing ${token}`)
+      assert.equal(d.toolRetrievalHint.includes('Argon'), false, `${language} toolRetrievalHint must not list Argon as active`)
+      for (const id of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']) {
+        assert.ok(d.step1.includes(id), `${language} step1 missing ${id}`)
+        assert.ok(d.route.includes(id), `${language} route missing ${id}`)
+        assert.ok(d.route.includes(id + '-google'), `${language} route missing ${id}-google`)
+      }
+      assert.ok(d.route.includes('google-vertex-argon'), `${language} route must preserve provider ID`)
+      assert.match(d.step1, /gemini-4-argon.*(?:已废弃|deprecated).*gemini-4-carbon/i)
+      assert.match(d.route, /(?:已废弃兼容|Deprecated compat).*gemini-4-argon.*gemini-4-argon-google.*gemini-4-carbon/i)
+    } finally { await r.close() }
+  }
 })

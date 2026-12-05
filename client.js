@@ -155,7 +155,7 @@ window.__ModuleLoader__.load({
     const dictionaries = {
       zh: {
         title: 'Gemini 4 Adapter',
-        subtitle: '聚合 Gemini API 与 Vertex AI 官方双通道（Argon / Carbon / Hydrogen / Neon）· 原生思考档位、独立协议与韧性长解码',
+        subtitle: '聚合 Gemini API 与 Vertex AI 官方双通道（Carbon / Hydrogen / Neon，共 6 个活跃模型）· 原生思考档位、独立协议与韧性长解码',
         summaryLabel: '当前配置摘要',
         summaryLongDecode: '长解码',
         summaryEffectiveCap: '静态有效预算上限',
@@ -166,7 +166,7 @@ window.__ModuleLoader__.load({
         visible: '已显示',
         hidden: '已隐藏',
         reasoningLabel: '默认思考档位（Thinking Level）',
-        reasoningHint: '通道默认支持 Low / Medium（默认） / High 三档；Gemini 4 Hydrogen 与 Neon 会话内额外支持 XHigh 第四档。按所选协议映射原生思考级别与思考摘要，永不发送 thinkingBudget。',
+        reasoningHint: '通道默认支持 Low / Medium（默认） / High 三档（Carbon 及历史 Argon 兼容路由采用三档）；Gemini 4 Hydrogen 与 Neon 会话内额外支持 XHigh 第四档。按所选协议映射原生思考级别与思考摘要，永不发送 thinkingBudget。',
         level_low: 'Low（低）',
         level_medium: 'Medium（默认）',
         level_high: 'High（高）',
@@ -196,7 +196,7 @@ window.__ModuleLoader__.load({
         toolRetrieval_off: '关闭',
         toolRetrieval_explicit: '按工具声明延迟（默认）',
         toolRetrieval_auto: '自动延迟外部与 MCP 工具',
-        toolRetrievalHint: '仅在 Gemini API 通道 + Interactions v1beta 协议下的 Gemini 4 全系模型（Argon / Carbon / Hydrogen / Neon）生效：该路由向宿主声明 in-history 原生 system_input 动态工具热插拔能力；开启按需检索后额外注入服务端 tool_search 按需加载延迟工具（关闭时仅停用 tool_search 与延迟标记，不影响原生热插拔）；Vertex AI 通道与显式锁定 /v1/interactions 的自定义网关自动回退为常规全量加载，不会触发上游 400。',
+        toolRetrievalHint: '仅在 Gemini API 通道 + Interactions v1beta 协议下的 Gemini 4 活跃模型（Carbon / Hydrogen / Neon）生效：该路由向宿主声明 in-history 原生 system_input 动态工具热插拔能力；开启按需检索后额外注入服务端 tool_search 按需加载延迟工具（关闭时仅停用 tool_search 与延迟标记，不影响原生热插拔）；Vertex AI 通道与显式锁定 /v1/interactions 的自定义网关自动回退为常规全量加载，不会触发上游 400。',
         filesApiLabel: '允许 Gemini Files API 文件切片上传（仅 Gemini API）',
         filesApiHint: '默认关闭。开启后将注册 argon_slice_file 工具，支持在 Gemini API（*-google）模型下通过 Interactions 与 GenerateContent 双协议对 PDF、Office 文档、电子表格、视频与音频按需切片读取；本地文件会上传至 Google Files API（云端托管最长 48 小时，关闭后新请求立即停止注入）。Vertex AI 通道不受影响且不会上传文件。',
         resetDefaults: '恢复插件默认值',
@@ -208,12 +208,12 @@ window.__ModuleLoader__.load({
         advTitle: '5. 能力边界、自动兼容与接入说明',
         capabilities: '实测边界：两通道 GenerateContent 均有真实生成记录，两通道 Interactions 短调用与本地工具往返已实测；Gemini Interactions 后台已测至 63,303 tokens 与单次 POST 冷恢复入口；严格跨 65,536 真实输出尚未观测，Vertex Interactions > 65,536 保持门控。',
         how: '自动检测与凭据复用',
-        step1: '在 DSH「设置 → 模型」的 Google 或 Google Vertex AI 中添加 gemini-4-argon / gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon 后，本分组自动出现对应双通道入口。',
+        step1: '在 DSH「设置 → 模型」的 Google 或 Google Vertex AI 中添加 gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon 后，本分组自动出现对应双通道 6 个活跃模型入口（gemini-4-argon 已废弃并移出选择器，旧会话/旧调用将自动路由至 gemini-4-carbon）。',
         step2: 'Vertex AI 读取 GOOGLE_APPLICATION_CREDENTIALS / GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION；Gemini API 复用已配置的 GOOGLE_API_KEY。',
         step3: '插件同时为原生 google 与 google-vertex 入口注入 GenerateContent 兼容保护（原生思考档位映射、剥离采样参数与签名回传）；Interactions 后台冷恢复与单次 POST 防重锁属于本插件对应的 Interactions 协议通道。',
         scope: '路由标识',
         detail: 'GenerateContent 检查点重连、工具签名回放与 Interactions 未知远端状态防重锁均为各自协议的内置自动机制；若遇云端终止未确认或未知中断，请结合下方诊断记录人工核查。',
-        route: '提供方路由：google-vertex-argon · 模型 ID：gemini-4-argon / gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon (Vertex AI) · gemini-4-argon-google / gemini-4-carbon-google / gemini-4-hydrogen-google / gemini-4-neon-google (Gemini API)',
+        route: '提供方路由：google-vertex-argon · 活跃模型 ID（6 个）：gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon (Vertex AI) · gemini-4-carbon-google / gemini-4-hydrogen-google / gemini-4-neon-google (Gemini API) · 已废弃兼容：gemini-4-argon / gemini-4-argon-google 自动路由至 gemini-4-carbon',
         recoveryTitle: '后台任务恢复',
         recoveryHint: '最近 20 条脱敏状态，未解除记录优先。这里只解除本地防重拦截，不取消云端任务，也不自动重发。',
         recoveryRefresh: '刷新恢复状态',
@@ -247,7 +247,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         title: 'Gemini 4 Adapter',
-        subtitle: 'Official Gemini API & Vertex AI dual-route integration (Argon, Carbon, Hydrogen & Neon) · native thinking levels, independent protocols & resilient long decode',
+        subtitle: 'Official Gemini API & Vertex AI dual-route integration (Carbon, Hydrogen & Neon · 6 active models) · native thinking levels, independent protocols & resilient long decode',
         summaryLabel: 'Current configuration',
         summaryLongDecode: 'Long Decode',
         summaryEffectiveCap: 'Static effective cap',
@@ -258,7 +258,7 @@ window.__ModuleLoader__.load({
         visible: 'Visible',
         hidden: 'Hidden',
         reasoningLabel: 'Default Thinking Level',
-        reasoningHint: 'The channel defaults to Low, Medium (default), and High; Gemini 4 Hydrogen and Neon additionally accept XHigh in-session. Mapped to each protocol\'s native thinking level and summary output without sending thinkingBudget.',
+        reasoningHint: 'The channel defaults to Low, Medium (default), and High (Carbon and legacy Argon compatibility routes use 3 tiers); Gemini 4 Hydrogen and Neon additionally accept XHigh in-session. Mapped to each protocol\'s native thinking level and summary output without sending thinkingBudget.',
         level_low: 'Low',
         level_medium: 'Medium (Default)',
         level_high: 'High',
@@ -288,7 +288,7 @@ window.__ModuleLoader__.load({
         toolRetrieval_off: 'Off',
         toolRetrieval_explicit: 'Explicit deferred (Default)',
         toolRetrieval_auto: 'Auto-defer external & MCP',
-        toolRetrievalHint: 'Active only for Gemini 4 models (Argon, Carbon, Hydrogen, and Neon) on the Gemini API route with the Interactions v1beta protocol: this route declares native in-history system_input dynamic tool hot-swap capability to the Host, and enabling retrieval additionally injects server-side tool_search to load deferred tools on demand (turning it off only disables tool_search and defer_loading while keeping native hot-swap). Vertex AI routes and custom gateways pinned to /v1/interactions automatically fall back to standard full tool loading without triggering upstream 400 errors.',
+        toolRetrievalHint: 'Active only for active Gemini 4 models (Carbon, Hydrogen, and Neon) on the Gemini API route with the Interactions v1beta protocol: this route declares native in-history system_input dynamic tool hot-swap capability to the Host, and enabling retrieval additionally injects server-side tool_search to load deferred tools on demand (turning it off only disables tool_search and defer_loading while keeping native hot-swap). Vertex AI routes and custom gateways pinned to /v1/interactions automatically fall back to standard full tool loading without triggering upstream 400 errors.',
         filesApiLabel: 'Allow Gemini Files API file-slicing uploads (Gemini API only)',
         filesApiHint: 'Off by default. Enabling registers the argon_slice_file tool for on-demand PDF, Office document, spreadsheet, video, and audio slicing on Gemini API (*-google) models across both Interactions and GenerateContent. Local files are uploaded to the Google Files API (hosted up to 48 hours; disabling immediately stops URI injection on new requests). Vertex AI models are unaffected and never upload files.',
         resetDefaults: 'Restore Plugin Defaults',
@@ -300,12 +300,12 @@ window.__ModuleLoader__.load({
         advTitle: '5. Capabilities, Verification & Setup Guide',
         capabilities: 'Verification boundaries: both routes have live-verified GenerateContent generation records, and both routes have live-verified Interactions short calls and local tool round-trips. Gemini Interactions background is verified up to 63,303 tokens with single-POST cold resume entry; strict > 65,536 live output is not yet observed, and Vertex Interactions > 65,536 remains gated.',
         how: 'Auto-detection & credential reuse',
-        step1: 'Add gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen, or gemini-4-neon under Google or Google Vertex AI in Models settings to expose both routes automatically.',
+        step1: 'Add gemini-4-carbon, gemini-4-hydrogen, or gemini-4-neon under Google or Google Vertex AI in Models settings to expose the 6 active dual-route models automatically (gemini-4-argon is deprecated and removed from the picker; legacy requests auto-route to gemini-4-carbon).',
         step2: 'Vertex AI reads GOOGLE_APPLICATION_CREDENTIALS / GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION; Gemini API reuses your configured GOOGLE_API_KEY.',
         step3: 'Native google and google-vertex entries receive GenerateContent compatibility protection (native thinkingLevel mapping, sampling parameter stripping, and thoughtSignature replay); Interactions background cold resume and single-POST dedup locks belong to this plugin\'s Interactions protocol route.',
         scope: 'Route identifiers',
         detail: 'GenerateContent checkpoint reconnect, tool signature replay, and Interactions unknown-remote-state dedup locks run automatically within their respective protocols; if remote termination is unconfirmed or interrupted in an unknown state, inspect the diagnostics panel below.',
-        route: 'Provider route: google-vertex-argon · Models: gemini-4-argon / gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon (Vertex AI) · gemini-4-argon-google / gemini-4-carbon-google / gemini-4-hydrogen-google / gemini-4-neon-google (Gemini API)',
+        route: 'Provider route: google-vertex-argon · Active models (6): gemini-4-carbon / gemini-4-hydrogen / gemini-4-neon (Vertex AI) · gemini-4-carbon-google / gemini-4-hydrogen-google / gemini-4-neon-google (Gemini API) · Deprecated compat: gemini-4-argon / gemini-4-argon-google auto-route to gemini-4-carbon',
         recoveryTitle: 'Background Task Recovery',
         recoveryHint: 'Latest 20 redacted states, unreleased records first. This only releases the local duplicate-send block; it never cancels a cloud task or automatically resends a request.',
         recoveryRefresh: 'Refresh recovery status',
@@ -546,10 +546,12 @@ window.__ModuleLoader__.load({
     Object.assign(dictionaries.zh, {
       inspectorTimeline: '请求列表', inspectorThinking: '思考等级', inspectorFailure: '失败类别', inspectorDuration: '耗时',
       inspectorAssociation: '关联状态', inspectorTokenWatermark: 'Token 水位', inspectorEyebrow: 'GEMINI 4 / DEBUG',
+      inspectorCacheHitRate: '缓存命中率', inspectorCumulativeCacheHitRate: '累计缓存命中率',
     })
     Object.assign(dictionaries.en, {
       inspectorTimeline: 'Requests', inspectorThinking: 'Thinking level', inspectorFailure: 'Failure category', inspectorDuration: 'Duration',
       inspectorAssociation: 'Association status', inspectorTokenWatermark: 'Token watermark', inspectorEyebrow: 'GEMINI 4 / DEBUG',
+      inspectorCacheHitRate: 'Cache hit rate', inspectorCumulativeCacheHitRate: 'Cumulative cache hit rate',
     })
 
     function installAdjacentPicker(ctx) {
@@ -844,6 +846,10 @@ window.__ModuleLoader__.load({
 
     const knownTokens = value => Number.isSafeInteger(value) && value >= 0
     const tokenText = value => knownTokens(value) ? numberFormatter.format(value) : '—'
+    function cacheHitRateText(cached, prompt) {
+      if (!knownTokens(cached) || !knownTokens(prompt) || prompt <= 0 || cached > prompt) return '—'
+      return ((cached * 100) / prompt).toFixed(1) + '%'
+    }
 
     function ResponsePage({ page, query, readPage, busy, t }) {
       if (!page) return null
@@ -883,27 +889,45 @@ window.__ModuleLoader__.load({
       const value = input => input === null || input === undefined ? t('inspectorUnknown') : Array.isArray(input) ? input.join(', ') || '—' : String(input)
       const duration = ms => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? formatDuration(ms) : t('inspectorUnknown')
       const u = record.tokenUsage || {}
+      const reportedCacheHit = cacheHitRateText(u.reportedCacheTokens, u.reportedInputTokens)
+      const billedCacheHit = cacheHitRateText(u.billedCachedTokens, u.billedPromptTokens)
       const fields = [
         ['id', t('inspectorRequestId'), record.id], ['route', t('inspectorRequestRoute'), routeName(record)],
         ['protocol', t('inspectorProtocol'), record.protocol], ['thinkingLevel', t('inspectorThinking'), record.thinkingLevel],
         ['outcome', t('inspectorOutcome'), record.outcome], ['failureCategory', t('inspectorFailure'), record.failureCategory],
         ['durationMs', t('inspectorDuration'), duration(record.durationMs)], ['finishReason', t('inspectorFinish'), hops.at(-1)?.finishReason],
         ['association', t('inspectorAssociation'), association(detail)],
+        ['cacheHitRate', t('inspectorCacheHitRate'), reportedCacheHit],
       ]
-      const columns = ['hopIndex', 'trigger', 'status', 'streamErrorStatus', 'errorPhase', 'backoffDelayMs', 'chunkCount', 'hasCheckpoint', 'finishReason', 'errorCodes', 'durationMs']
-      const watermark = [['In', 'reportedInputTokens'], ['Cache', 'reportedCacheTokens'], ['Out', 'outputTokens'], ['Think', 'thoughtsTokens'], ['Total', 'totalTokens']]
-      if (record.hopCount > 1) watermark.push(['Billed In', 'billedPromptTokens'], ['Billed Total', 'billedTotalTokens'])
+      if (record.hopCount > 1) fields.push(['billedCacheHitRate', t('inspectorCumulativeCacheHitRate'), billedCacheHit])
+      const columns = ['hopIndex', 'trigger', 'status', 'streamErrorStatus', 'errorPhase', 'backoffDelayMs', 'chunkCount', 'hasCheckpoint', 'finishReason', 'errorCodes', 'durationMs', 'cacheHitRate']
+      const watermark = [
+        ['In', tokenText(u.reportedInputTokens)],
+        ['Cache', tokenText(u.reportedCacheTokens)],
+        ['Out', tokenText(u.outputTokens)],
+        ['Think', tokenText(u.thoughtsTokens)],
+        ['Total', tokenText(u.totalTokens)],
+        ['Cache Hit', reportedCacheHit],
+      ]
+      if (record.hopCount > 1) {
+        watermark.push(
+          ['Billed In', tokenText(u.billedPromptTokens)],
+          ['Billed Cache', tokenText(u.billedCachedTokens)],
+          ['Billed Total', tokenText(u.billedTotalTokens)],
+          ['Billed Cache Hit', billedCacheHit],
+        )
+      }
       return h(React.Fragment, null,
         h('section', { className: 'card', 'aria-label': t('inspectorRequestSummary') },
           h('div', { className: 'ag-card-head' }, h('h3', null, t('inspectorRequestSummary')), badge(record)),
           h('dl', { className: 'ag-definition-grid' }, ...fields.map(([key, label, input]) => h('div', { key, 'data-summary-field': key }, h('dt', null, label), h('dd', null, value(input))))),
-          h('p', { className: 'ag-token-watermark', 'aria-label': t('inspectorTokenWatermark') }, watermark.map(([label, key]) => label + ': ' + tokenText(u[key])).join(' · ')),
+          h('p', { className: 'ag-token-watermark', 'aria-label': t('inspectorTokenWatermark') }, watermark.map(([label, text]) => label + ': ' + text).join(' · ')),
         ),
         h('section', { className: 'card', 'aria-label': t('inspectorStepHopTable') },
           h('h3', null, t('inspectorStepHopTable')),
           hops.length ? h('div', { className: 'ag-hop-scroll', tabIndex: 0 }, h('table', null,
-            h('thead', null, h('tr', null, ...columns.map(key => h('th', { key, scope: 'col' }, key === 'hopIndex' ? '#hopIndex' : key)))),
-            h('tbody', null, ...hops.map((hop, index) => h('tr', { key: index, 'data-hop-index': hop.hopIndex }, ...columns.map(key => h('td', { key, 'data-hop-field': key }, value(hop[key])))))),
+            h('thead', null, h('tr', null, ...columns.map(key => h('th', { key, scope: 'col' }, key === 'hopIndex' ? '#hopIndex' : key === 'cacheHitRate' ? t('inspectorCacheHitRate') : key)))),
+            h('tbody', null, ...hops.map((hop, index) => h('tr', { key: index, 'data-hop-index': hop.hopIndex }, ...columns.map(key => h('td', { key, 'data-hop-field': key }, key === 'cacheHitRate' ? cacheHitRateText(hop?.cachedTokens, hop?.promptTokens) : value(hop[key])))))),
           )) : h('p', { className: 'muted' }, t('inspectorUnknown')),
           record.hopsDropped > 0 ? h('p', { className: 'muted' }, t('diagHopsDroppedPrefix') + record.hopsDropped + t('diagHopsDroppedSuffix')) : null,
         ),

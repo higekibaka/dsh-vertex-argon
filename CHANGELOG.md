@@ -2,6 +2,26 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.6.0] - 2026-12-06
+
+### Added
+- **Interactions `usage.initial_input_tokens` Watermark Support (`interaction-adapter.js`, `interactions.js`)**:
+  - Accepted valid non-negative safe integers from official `usage.initial_input_tokens` as the authoritative/fallback first-hop context input watermark (`firstInput`), including multi-hop requests where usage is only emitted on the terminal event after `originalPromptClosed` is true, while preserving single-hop capture when absent and preventing cumulative `total_input_tokens` from overwriting host context watermarks.
+- **Deterministic Canonical JSON Schema Key Sorting (`interactions-input.js`, `adapter.js`)**:
+  - Added cycle/depth-safe, non-mutating canonical JSON key sorting (preserving array element order) to outbound tool declarations across both Interactions (top-level `tools[].parameters` and `system_input.added_tools[].parameters`) and GenerateContent (`functionDeclarations[].parameters` / `parametersJsonSchema`), preventing external/MCP tool schema key-order jitter from invalidating Gemini 4 Layer-2 prefix cache.
+- **Inspector Debug Cache Hit Rate Display (`client.js`, `test/client-debug.test.mjs`)**:
+  - Computed and displayed cache hit rate percentages purely in the Inspector Debug UI from existing token fields (`reportedCacheTokens / reportedInputTokens`, multi-hop `billedCachedTokens / billedPromptTokens`, and per-hop `cachedTokens / promptTokens`, rendering `—` when the denominator is `0`, missing, `null`, or invalid) with bilingual zh/en labels and a 12-column Step/Hop trajectory table, without modifying diagnostic persistence schemas or re-introducing retired cost/modality/overview modules.
+
+### Changed
+- **Unconditional Explicit `cachedContent` Stripping Across All Gemini 4 Models (`adapter.js`)**:
+  - Removed the `supportsXhighReasoning` gate in `gemini4StreamSimple` and `sanitizeGemini4ExtraBody` so all Gemini 4 models (Carbon, Hydrogen, Neon, and deprecated Argon compatibility routes) unconditionally strip top-level, `config`, and `httpOptions.extraBody` `cachedContent` / `cached_content` fields before outbound GenerateContent requests.
+
+### Deprecated
+- **Full Deprecation of `gemini-4-argon` (`adapter.js`, `interactions-input.js`, `client.js`, `locale/{zh,en}.json`, `package.json`, docs & tests)**:
+  - Removed `gemini-4-argon` and `gemini-4-argon-google` from active model registration (`getProfiles()`), the model picker catalog, active route detection (`detectPiAiArgonRoutes()`), and active package keywords, streamlining the dual official channels to 6 active models (Carbon, Hydrogen, and Neon across Vertex AI and Gemini API).
+  - Switched empty route fallback (`hasVertexCarbon`) and default upstream model (`officialUpstreamModel`) from `gemini-4-argon` to `gemini-4-carbon`.
+  - Preserved smooth backward compatibility by auto-routing legacy `gemini-4-argon` / `gemini-4-argon-google` callers to `gemini-4-carbon` (3-tier `low`/`medium`/`high` reasoning with `max` → `high` and `xhigh` rejected, plus safe cross-model history degradation), while keeping package name `dsh-vertex-argon`, host registration `local-vertex-argon`, provider ID `google-vertex-argon`, tools `argon_inspect` / `argon_slice_file`, and storage domains `vertex_argon_*` unchanged.
+
 ## [2.5.0] - 2026-12-05
 
 ### Added

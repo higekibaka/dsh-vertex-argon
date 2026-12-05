@@ -146,57 +146,64 @@ test('adapter getProfiles cache key, resolveModel, and prepareCall declare syste
   const liveCfg = baseCfg({ interactionsToolRetrieval: 'explicit' })
   const adapter = createArgonAdapter(ctx, () => liveCfg)
 
-  const checkModel = async (model, expectInHistory) => {
+  const checkModel = async (model, expectInHistory, expectInProfiles = true) => {
     const resolved = await adapter.resolveModel(PROVIDER, model)
     const prepared = await adapter.prepareCall(PROVIDER, model)
     const profileModel = adapter.inner.current().profiles.get(PROVIDER).piProvider.getModels().find(m => m.id === model)
+    if (!expectInProfiles) {
+      assert.equal(profileModel, undefined, `getProfiles must exclude deprecated ${model}`)
+    }
     if (expectInHistory) {
       assert.equal(resolved.systemPromptUpdate, 'in-history', `resolveModel ${model} systemPromptUpdate`)
       assert.equal(resolved.toolUpdate, 'in-history', `resolveModel ${model}`)
       assert.equal(prepared.model.systemPromptUpdate, 'in-history', `prepareCall ${model} systemPromptUpdate`)
       assert.equal(prepared.model.toolUpdate, 'in-history', `prepareCall ${model}`)
-      assert.equal(profileModel.systemPromptUpdate, 'in-history', `getProfiles ${model} systemPromptUpdate`)
-      assert.equal(profileModel.toolUpdate, 'in-history', `getProfiles ${model}`)
+      if (expectInProfiles) {
+        assert.equal(profileModel.systemPromptUpdate, 'in-history', `getProfiles ${model} systemPromptUpdate`)
+        assert.equal(profileModel.toolUpdate, 'in-history', `getProfiles ${model}`)
+      }
     } else {
       assert.equal(resolved.systemPromptUpdate, undefined, `resolveModel ${model} systemPromptUpdate`)
       assert.equal(resolved.toolUpdate, undefined, `resolveModel ${model}`)
       assert.equal(prepared.model.systemPromptUpdate, undefined, `prepareCall ${model} systemPromptUpdate`)
       assert.equal(prepared.model.toolUpdate, undefined, `prepareCall ${model}`)
-      assert.equal(profileModel.systemPromptUpdate, undefined, `getProfiles ${model} systemPromptUpdate`)
-      assert.equal(profileModel.toolUpdate, undefined, `getProfiles ${model}`)
+      if (expectInProfiles) {
+        assert.equal(profileModel.systemPromptUpdate, undefined, `getProfiles ${model} systemPromptUpdate`)
+        assert.equal(profileModel.toolUpdate, undefined, `getProfiles ${model}`)
+      }
     }
   }
 
-  // explicit + interactions: all four Gemini API models (Argon/Carbon/Hydrogen/Neon) get toolUpdate; Vertex models never do
-  await checkModel(GOOGLE_API_MODEL, true)
-  await checkModel(GOOGLE_API_CARBON_MODEL, true)
-  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true)
-  await checkModel(GOOGLE_API_NEON_MODEL, true)
-  await checkModel(MODEL, false)
-  await checkModel(CARBON_MODEL, false)
-  await checkModel(HYDROGEN_MODEL, false)
-  await checkModel(NEON_MODEL, false)
+  // explicit + interactions: active Gemini API models (Carbon/Hydrogen/Neon) get toolUpdate; legacy Argon compat resolves via Carbon without appearing in getProfiles
+  await checkModel(GOOGLE_API_MODEL, true, false)
+  await checkModel(GOOGLE_API_CARBON_MODEL, true, true)
+  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true, true)
+  await checkModel(GOOGLE_API_NEON_MODEL, true, true)
+  await checkModel(MODEL, false, false)
+  await checkModel(CARBON_MODEL, false, true)
+  await checkModel(HYDROGEN_MODEL, false, true)
+  await checkModel(NEON_MODEL, false, true)
 
   // Live toggle to 'off' invalidates getProfiles but keeps the native in-history capability declared.
   liveCfg.interactionsToolRetrieval = 'off'
-  await checkModel(GOOGLE_API_MODEL, true)
-  await checkModel(GOOGLE_API_CARBON_MODEL, true)
-  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true)
-  await checkModel(GOOGLE_API_NEON_MODEL, true)
+  await checkModel(GOOGLE_API_MODEL, true, false)
+  await checkModel(GOOGLE_API_CARBON_MODEL, true, true)
+  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true, true)
+  await checkModel(GOOGLE_API_NEON_MODEL, true, true)
 
   // Live toggle to 'auto' keeps toolUpdate
   liveCfg.interactionsToolRetrieval = 'auto'
-  await checkModel(GOOGLE_API_MODEL, true)
-  await checkModel(GOOGLE_API_CARBON_MODEL, true)
-  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true)
-  await checkModel(GOOGLE_API_NEON_MODEL, true)
+  await checkModel(GOOGLE_API_MODEL, true, false)
+  await checkModel(GOOGLE_API_CARBON_MODEL, true, true)
+  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true, true)
+  await checkModel(GOOGLE_API_NEON_MODEL, true, true)
 
   // GenerateContent protocol never exposes toolUpdate
   liveCfg.googleProtocol = 'generate-content'
-  await checkModel(GOOGLE_API_MODEL, false)
-  await checkModel(GOOGLE_API_CARBON_MODEL, false)
-  await checkModel(GOOGLE_API_HYDROGEN_MODEL, false)
-  await checkModel(GOOGLE_API_NEON_MODEL, false)
+  await checkModel(GOOGLE_API_MODEL, false, false)
+  await checkModel(GOOGLE_API_CARBON_MODEL, false, true)
+  await checkModel(GOOGLE_API_HYDROGEN_MODEL, false, true)
+  await checkModel(GOOGLE_API_NEON_MODEL, false, true)
 })
 
 test('buildInteractionRequest handles explicit/auto/off modes, short_description gating, client tool_search, and unsupported model stripping', async () => {

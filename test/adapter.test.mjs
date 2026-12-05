@@ -30,6 +30,7 @@ import {
   narrowMaxReasoning,
   syncGemini4ReasoningOptions,
   deepFreezeClone,
+  canonicalizeJsonKeys,
 } from '../adapter.js'
 import { Config, apply } from '../index.js'
 import { bodyBytes, fetchErrorCodes } from '../diagnostics.js'
@@ -116,7 +117,7 @@ const test = (name, fn) => nodeTest(name, async (...args) => {
   }
 })
 
-test('auto-detects google & google-vertex Argon configs and exposes both in plugin group', async () => {
+test('auto-detects google & google-vertex Carbon configs and excludes deprecated Argon from picker while auto-routing legacy Argon calls', async () => {
   const mockCtx = {
     get: k => {
       if (k === 'launchEnvironment') return { get: n => n === 'GOOGLE_CLOUD_API_KEY' || n === 'GOOGLE_API_KEY' ? { value: 'fixture-key' } : undefined }
@@ -126,8 +127,8 @@ test('auto-detects google & google-vertex Argon configs and exposes both in plug
             id: 'llm-pi-ai',
             config: {
               providers: {
-                google: { apiKeyEnv: 'GOOGLE_API_KEY', models: [{ id: 'gemini-4-argon' }] },
-                'google-vertex': { models: [{ id: 'gemini-4-argon' }] },
+                google: { apiKeyEnv: 'GOOGLE_API_KEY', models: [{ id: 'gemini-4-argon' }, { id: 'gemini-4-carbon' }] },
+                'google-vertex': { models: [{ id: 'gemini-4-argon' }, { id: 'gemini-4-carbon' }] },
               },
             },
           },
@@ -138,50 +139,71 @@ test('auto-detects google & google-vertex Argon configs and exposes both in plug
   const detected = detectPiAiArgonRoutes(mockCtx)
   assert.equal(detected.hasVertex, true)
   assert.equal(detected.hasGoogle, true)
+  assert.equal(detected.hasVertexCarbon, true)
+  assert.equal(detected.hasGoogleCarbon, true)
+  assert.equal('hasVertexArgon' in detected, false)
+  assert.equal('hasGoogleArgon' in detected, false)
   const a = createArgonAdapter(mockCtx, config)
   const argonProfile = a.inner.current().profiles.get(PROVIDER)
   assert.equal(argonProfile.maxRequestImages, 50)
   assert.equal(argonProfile.imageOffloadCountQuantum, 10)
   const models = await a.listModels(PROVIDER)
   assert.deepEqual(models.map(m => ({ id: m.id, name: m.name })), [
-    { id: MODEL, name: 'Gemini 4 Argon (Vertex AI)' },
-    { id: GOOGLE_API_MODEL, name: 'Gemini 4 Argon (Gemini API)' },
+    { id: CARBON_MODEL, name: 'Gemini 4 Carbon (Vertex AI)' },
+    { id: GOOGLE_API_CARBON_MODEL, name: 'Gemini 4 Carbon (Gemini API)' },
   ])
-  const mVertex = await a.resolveModel(PROVIDER, MODEL)
-  const mGoogle = await a.resolveModel(PROVIDER, GOOGLE_API_MODEL)
+  const mVertex = await a.resolveModel(PROVIDER, CARBON_MODEL)
+  const mGoogle = await a.resolveModel(PROVIDER, GOOGLE_API_CARBON_MODEL)
   assert.deepEqual(mVertex.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
   assert.deepEqual(mGoogle.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
   mode = 'tool'
-  const outGoogle = await collect(a.stream(req('high', GOOGLE_API_MODEL)))
+  const outGoogle = await collect(a.stream(req('high', GOOGLE_API_CARBON_MODEL)))
   assert.deepEqual(outGoogle.at(-1).reason, { kind: 'tool-calls' })
   assert.ok(outGoogle.some(c => c.type === 'reasoning-delta'))
   assert.ok(wire.at(-1).url.includes('generativelanguage.googleapis.com'))
-  assert.ok(wire.at(-1).url.includes('models/gemini-4-argon:streamGenerateContent'))
+  assert.ok(wire.at(-1).url.includes('models/gemini-4-carbon:streamGenerateContent'))
   assert.deepEqual(wire.at(-1).body.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH', includeThoughts: true })
-  // Multi-turn signed tool replay on Gemini API model
+  // Multi-turn signed tool replay on Gemini API Carbon model
   const blocks = outGoogle.filter(c => c.type === 'block-end').map(c => c.block)
   const call = blocks.find(b => b.type === 'tool-call')
   const finish = outGoogle.at(-1)
-  assert.equal(finish.replayState.response.model, GOOGLE_API_MODEL)
+  assert.equal(finish.replayState.response.model, GOOGLE_API_CARBON_MODEL)
   mode = 'text'
-  const next = req('medium', GOOGLE_API_MODEL)
+  const next = req('medium', GOOGLE_API_CARBON_MODEL)
   next.messages.push(
-    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: PROVIDER, model: GOOGLE_API_MODEL, replayState: finish.replayState }, content: blocks },
+    { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: PROVIDER, model: GOOGLE_API_CARBON_MODEL, replayState: finish.replayState }, content: blocks },
     { id: 't-1', role: 'tool', toolCallId: call.id, source: { kind: 'tool', callId: call.id }, content: [{ type: 'text', text: '42' }] },
   )
   const second = await collect(a.stream(next))
   assert.deepEqual(second.at(-1).reason, { kind: 'stop' })
   const parts = wire.at(-1).body.contents.flatMap(c => c.parts)
   assert.equal(parts.find(p => p.functionCall).thoughtSignature, 'dG9vbA==')
+
+  // Legacy Argon calls (including models/ prefix & case variants) auto-route to Carbon with 3-tier reasoning.
+  for (const [legacyId, expectHost] of [
+    [MODEL, '/v1beta1/'],
+    ['models/GEMINI-4-ARGON', '/v1beta1/'],
+    [GOOGLE_API_MODEL, 'generativelanguage.googleapis.com'],
+    ['models/GEMINI-4-ARGON-GOOGLE', 'generativelanguage.googleapis.com'],
+  ]) {
+    const legacyOut = await collect(a.stream(req('max', legacyId)))
+    assert.deepEqual(legacyOut.at(-1).reason, { kind: 'stop' })
+    assert.ok(wire.at(-1).url.includes(expectHost))
+    assert.ok(wire.at(-1).url.includes('models/gemini-4-carbon:streamGenerateContent'))
+    assert.deepEqual(wire.at(-1).body.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH', includeThoughts: true })
+    const beforeBad = wire.length
+    await assert.rejects(collect(a.stream(req('xhigh', legacyId))), /does not support/)
+    assert.equal(wire.length, beforeBad)
+  }
 })
 
-test('auto-detects google & google-vertex Carbon configs and routes both to upstream gemini-4-carbon', async () => {
+test('auto-detects google & google-vertex Carbon configs and routes both + legacy Argon to upstream gemini-4-carbon', async () => {
   assert.equal(isGoogleApiModel(GOOGLE_API_MODEL), true)
   assert.equal(isGoogleApiModel(GOOGLE_API_CARBON_MODEL), true)
   assert.equal(isGoogleApiModel(MODEL), false)
   assert.equal(isGoogleApiModel(CARBON_MODEL), false)
-  assert.equal(officialUpstreamModel(MODEL), MODEL)
-  assert.equal(officialUpstreamModel(GOOGLE_API_MODEL), MODEL)
+  assert.equal(officialUpstreamModel(MODEL), CARBON_MODEL)
+  assert.equal(officialUpstreamModel(GOOGLE_API_MODEL), CARBON_MODEL)
   assert.equal(officialUpstreamModel(CARBON_MODEL), CARBON_MODEL)
   assert.equal(officialUpstreamModel(GOOGLE_API_CARBON_MODEL), CARBON_MODEL)
 
@@ -211,9 +233,7 @@ test('auto-detects google & google-vertex Carbon configs and routes both to upst
   const a = createArgonAdapter(mockCtx, config)
   const models = await a.listModels(PROVIDER)
   assert.deepEqual(models.map(m => ({ id: m.id, name: m.name })), [
-    { id: MODEL, name: 'Gemini 4 Argon (Vertex AI)' },
     { id: CARBON_MODEL, name: 'Gemini 4 Carbon (Vertex AI)' },
-    { id: GOOGLE_API_MODEL, name: 'Gemini 4 Argon (Gemini API)' },
     { id: GOOGLE_API_CARBON_MODEL, name: 'Gemini 4 Carbon (Gemini API)' },
   ])
   mode = 'text'
@@ -230,13 +250,12 @@ test('auto-detects google & google-vertex Carbon configs and routes both to upst
   assert.deepEqual(wire.at(-1).body.generationConfig.thinkingConfig, { thinkingLevel: 'MEDIUM', includeThoughts: true })
 })
 
-test('auto-detects google & google-vertex Hydrogen configs and exposes all six official models', async () => {
+test('auto-detects google & google-vertex Hydrogen configs and exposes active Carbon + Hydrogen models', async () => {
   assert.equal(isGoogleApiModel(HYDROGEN_MODEL), false)
   assert.equal(isGoogleApiModel(GOOGLE_API_HYDROGEN_MODEL), true)
   assert.equal(officialUpstreamModel(HYDROGEN_MODEL), HYDROGEN_MODEL)
   assert.equal(officialUpstreamModel(GOOGLE_API_HYDROGEN_MODEL), HYDROGEN_MODEL)
-  // Hydrogen 不得挤进 Argon / Carbon 的上游映射。
-  assert.equal(officialUpstreamModel(MODEL), MODEL)
+  assert.equal(officialUpstreamModel(MODEL), CARBON_MODEL)
   assert.equal(officialUpstreamModel(GOOGLE_API_CARBON_MODEL), CARBON_MODEL)
 
   const mockCtx = {
@@ -265,10 +284,8 @@ test('auto-detects google & google-vertex Hydrogen configs and exposes all six o
   const a = createArgonAdapter(mockCtx, config)
   const models = await a.listModels(PROVIDER)
   assert.deepEqual(models.map(m => ({ id: m.id, name: m.name })), [
-    { id: MODEL, name: 'Gemini 4 Argon (Vertex AI)' },
     { id: CARBON_MODEL, name: 'Gemini 4 Carbon (Vertex AI)' },
     { id: HYDROGEN_MODEL, name: 'Gemini 4 Hydrogen (Vertex AI)' },
-    { id: GOOGLE_API_MODEL, name: 'Gemini 4 Argon (Gemini API)' },
     { id: GOOGLE_API_CARBON_MODEL, name: 'Gemini 4 Carbon (Gemini API)' },
     { id: GOOGLE_API_HYDROGEN_MODEL, name: 'Gemini 4 Hydrogen (Gemini API)' },
   ])
@@ -287,7 +304,6 @@ test('auto-detects google & google-vertex Hydrogen configs and exposes all six o
     input: ['text', 'image'],
     contextWindow: 1048576,
     maxTokens: 65536,
-    // Hydrogen 是唯一挂载 xhigh 的模型（官方第四档）。
     thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: null },
   })
   const resolved = await a.resolveModel(PROVIDER, HYDROGEN_MODEL)
@@ -313,7 +329,7 @@ test('auto-detects google & google-vertex Hydrogen configs and exposes all six o
   assert.equal(wire.length, before)
 })
 
-test('auto-detects google & google-vertex Neon configs and exposes all eight official models', async () => {
+test('auto-detects google & google-vertex Neon configs and exposes all six active official models', async () => {
   assert.equal(isNeonModel(NEON_MODEL), true)
   assert.equal(isNeonModel(GOOGLE_API_NEON_MODEL), true)
   assert.equal(isNeonModel('models/gemini-4-neon'), true)
@@ -340,7 +356,7 @@ test('auto-detects google & google-vertex Neon configs and exposes all eight off
   assert.equal(officialUpstreamModel(GOOGLE_API_NEON_MODEL), NEON_MODEL)
   assert.equal(officialUpstreamModel(HYDROGEN_MODEL), HYDROGEN_MODEL)
   assert.equal(officialUpstreamModel(GOOGLE_API_CARBON_MODEL), CARBON_MODEL)
-  assert.equal(officialUpstreamModel(MODEL), MODEL)
+  assert.equal(officialUpstreamModel(MODEL), CARBON_MODEL)
 
   const mockCtx = {
     get: k => {
@@ -368,11 +384,9 @@ test('auto-detects google & google-vertex Neon configs and exposes all eight off
   const a = createArgonAdapter(mockCtx, { ...config, reasoning: 'low' })
   const models = await a.listModels(PROVIDER)
   assert.deepEqual(models.map(m => ({ id: m.id, name: m.name })), [
-    { id: MODEL, name: 'Gemini 4 Argon (Vertex AI)' },
     { id: CARBON_MODEL, name: 'Gemini 4 Carbon (Vertex AI)' },
     { id: HYDROGEN_MODEL, name: 'Gemini 4 Hydrogen (Vertex AI)' },
     { id: NEON_MODEL, name: 'Gemini 4 Neon (Vertex AI)' },
-    { id: GOOGLE_API_MODEL, name: 'Gemini 4 Argon (Gemini API)' },
     { id: GOOGLE_API_CARBON_MODEL, name: 'Gemini 4 Carbon (Gemini API)' },
     { id: GOOGLE_API_HYDROGEN_MODEL, name: 'Gemini 4 Hydrogen (Gemini API)' },
     { id: GOOGLE_API_NEON_MODEL, name: 'Gemini 4 Neon (Gemini API)' },
@@ -446,9 +460,11 @@ test('auto-detects google & google-vertex Neon configs and exposes all eight off
   mode = 'tool'
 })
 
-test('explicit routes and fallback detection carry Hydrogen and Neon flags without changing Argon defaults', () => {
+test('explicit routes and fallback detection default to Carbon and drop active Argon flags', () => {
   const explicit = detectPiAiArgonRoutes(ctx, { hasVertex: true, hasGoogle: true, hasVertexHydrogen: true, hasGoogleHydrogen: true, hasVertexNeon: true, hasGoogleNeon: true })
-  assert.deepEqual({ v: explicit.hasVertex, g: explicit.hasGoogle, va: explicit.hasVertexArgon, ga: explicit.hasGoogleArgon, vh: explicit.hasVertexHydrogen, gh: explicit.hasGoogleHydrogen, vn: explicit.hasVertexNeon, gn: explicit.hasGoogleNeon }, { v: true, g: true, va: true, ga: true, vh: true, gh: true, vn: true, gn: true })
+  assert.deepEqual({ v: explicit.hasVertex, g: explicit.hasGoogle, vc: explicit.hasVertexCarbon, gc: explicit.hasGoogleCarbon, vh: explicit.hasVertexHydrogen, gh: explicit.hasGoogleHydrogen, vn: explicit.hasVertexNeon, gn: explicit.hasGoogleNeon }, { v: true, g: true, vc: true, gc: true, vh: true, gh: true, vn: true, gn: true })
+  assert.equal('hasVertexArgon' in explicit, false)
+  assert.equal('hasGoogleArgon' in explicit, false)
   assert.equal(detectPiAiArgonRoutes(ctx, { hasGoogle: true, hasGoogleHydrogen: true }).hasVertexHydrogen, false)
   assert.equal(detectPiAiArgonRoutes(ctx, { hasVertex: true, hasVertexHydrogen: true }).hasGoogleHydrogen, false)
   assert.equal(detectPiAiArgonRoutes(ctx, { hasGoogle: true, hasGoogleNeon: true }).hasVertexNeon, false)
@@ -456,27 +472,59 @@ test('explicit routes and fallback detection carry Hydrogen and Neon flags witho
   assert.equal(detectPiAiArgonRoutes(ctx, { hasVertex: false, hasVertexNeon: true }).hasVertex, true)
   assert.equal(detectPiAiArgonRoutes(ctx, { hasGoogle: false, hasGoogleNeon: true }).hasGoogle, true)
 
-  // 无 configEditor 的兜底分支：保持只暴露 Vertex Argon，Hydrogen 与 Neon 明确关闭。
+  // 无 configEditor 的兜底分支：只暴露 Vertex Carbon，Hydrogen 与 Neon 明确关闭。
   const fallback = detectPiAiArgonRoutes(ctx)
-  assert.deepEqual({ v: fallback.hasVertex, g: fallback.hasGoogle, va: fallback.hasVertexArgon, vh: fallback.hasVertexHydrogen, gh: fallback.hasGoogleHydrogen, vn: fallback.hasVertexNeon, gn: fallback.hasGoogleNeon }, { v: true, g: false, va: true, vh: false, gh: false, vn: false, gn: false })
+  assert.deepEqual({ v: fallback.hasVertex, g: fallback.hasGoogle, vc: fallback.hasVertexCarbon, gc: fallback.hasGoogleCarbon, vh: fallback.hasVertexHydrogen, gh: fallback.hasGoogleHydrogen, vn: fallback.hasVertexNeon, gn: fallback.hasGoogleNeon }, { v: true, g: false, vc: true, gc: false, vh: false, gh: false, vn: false, gn: false })
+  assert.equal('hasVertexArgon' in fallback, false)
+  assert.equal('hasGoogleArgon' in fallback, false)
 
-  // configEditor 里没有任何 gemini-4 模型时，Argon 默认回退必须同时排除 Carbon、Hydrogen 与 Neon。
+  // configEditor 里没有任何活跃 gemini-4 模型时，回退只暴露 Vertex Carbon。
   const emptyProviderCtx = {
     get: k => k === 'configEditor' ? {
       entries: () => [{ options: { id: 'llm-pi-ai', config: { providers: { google: { models: [] }, 'google-vertex': { models: [] } } } } }],
     } : undefined,
   }
   const empty = detectPiAiArgonRoutes(emptyProviderCtx)
-  assert.deepEqual({ v: empty.hasVertex, g: empty.hasGoogle, va: empty.hasVertexArgon, vh: empty.hasVertexHydrogen, gh: empty.hasGoogleHydrogen, vn: empty.hasVertexNeon, gn: empty.hasGoogleNeon }, { v: true, g: false, va: true, vh: false, gh: false, vn: false, gn: false })
+  assert.deepEqual({ v: empty.hasVertex, g: empty.hasGoogle, vc: empty.hasVertexCarbon, gc: empty.hasGoogleCarbon, vh: empty.hasVertexHydrogen, gh: empty.hasGoogleHydrogen, vn: empty.hasVertexNeon, gn: empty.hasGoogleNeon }, { v: true, g: false, vc: true, gc: false, vh: false, gh: false, vn: false, gn: false })
 
-  // 仅配置 Vertex Neon 时，不应强行回退注册 Vertex Argon，且名称不带 (Vertex AI) 后缀。
+  // 原生配置仅保留已弃用的 gemini-4-argon 时，自动为对应通道启用同路由 Carbon（绝不注册 Argon，也不把 Google-only 错误回退到 Vertex）。
+  const googleOnlyArgonCtx = {
+    get: k => {
+      if (k === 'launchEnvironment') return { get: n => n === 'GOOGLE_API_KEY' ? { value: 'fixture-key' } : undefined }
+      if (k === 'configEditor') return {
+        entries: () => [{ options: { id: 'llm-pi-ai', config: { providers: { google: { apiKeyEnv: 'GOOGLE_API_KEY', models: [{ id: 'gemini-4-argon' }] }, 'google-vertex': { models: [] } } } } }],
+      }
+    },
+  }
+  const googleOnlyArgon = detectPiAiArgonRoutes(googleOnlyArgonCtx)
+  assert.deepEqual(
+    { v: googleOnlyArgon.hasVertex, g: googleOnlyArgon.hasGoogle, vc: googleOnlyArgon.hasVertexCarbon, gc: googleOnlyArgon.hasGoogleCarbon, vh: googleOnlyArgon.hasVertexHydrogen, gh: googleOnlyArgon.hasGoogleHydrogen, vn: googleOnlyArgon.hasVertexNeon, gn: googleOnlyArgon.hasGoogleNeon },
+    { v: false, g: true, vc: false, gc: true, vh: false, gh: false, vn: false, gn: false },
+  )
+  const googleOnlyAdapter = createArgonAdapter(googleOnlyArgonCtx, config)
+  assert.deepEqual(googleOnlyAdapter.inner.current().profiles.get(PROVIDER).piProvider.getModels().map(m => ({ id: m.id, name: m.name })), [
+    { id: GOOGLE_API_CARBON_MODEL, name: 'Gemini 4 Carbon (Gemini API)' },
+  ])
+
+  const vertexOnlyArgonCtx = {
+    get: k => k === 'configEditor' ? {
+      entries: () => [{ options: { id: 'llm-pi-ai', config: { providers: { google: { models: [] }, 'google-vertex': { models: [{ id: 'models/gemini-4-argon' }] } } } } }],
+    } : undefined,
+  }
+  const vertexOnlyArgon = detectPiAiArgonRoutes(vertexOnlyArgonCtx)
+  assert.deepEqual(
+    { v: vertexOnlyArgon.hasVertex, g: vertexOnlyArgon.hasGoogle, vc: vertexOnlyArgon.hasVertexCarbon, gc: vertexOnlyArgon.hasGoogleCarbon },
+    { v: true, g: false, vc: true, gc: false },
+  )
+
+  // 仅配置 Vertex Neon 时，不应强行回退注册 Vertex Carbon，且名称不带 (Vertex AI) 后缀。
   const neonOnlyCtx = {
     get: k => k === 'configEditor' ? {
       entries: () => [{ options: { id: 'llm-pi-ai', config: { providers: { google: { models: [] }, 'google-vertex': { models: [{ id: 'gemini-4-neon' }] } } } } }],
     } : undefined,
   }
   const neonOnly = detectPiAiArgonRoutes(neonOnlyCtx)
-  assert.deepEqual({ v: neonOnly.hasVertex, g: neonOnly.hasGoogle, va: neonOnly.hasVertexArgon, vn: neonOnly.hasVertexNeon, gn: neonOnly.hasGoogleNeon }, { v: true, g: false, va: false, vn: true, gn: false })
+  assert.deepEqual({ v: neonOnly.hasVertex, g: neonOnly.hasGoogle, vc: neonOnly.hasVertexCarbon, vn: neonOnly.hasVertexNeon, gn: neonOnly.hasGoogleNeon }, { v: true, g: false, vc: false, vn: true, gn: false })
   const neonOnlyAdapter = createArgonAdapter(neonOnlyCtx, config)
   assert.deepEqual(neonOnlyAdapter.inner.current().profiles.get(PROVIDER).piProvider.getModels().map(m => ({ id: m.id, name: m.name })), [
     { id: NEON_MODEL, name: 'Gemini 4 Neon' },
@@ -1197,13 +1245,25 @@ test('Google connection honors an explicit key, the official apiKeyEnv order and
 const crossTools = [{ name: 'echo', description: 'offline fixture only', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } }]
 const crossSignature = Buffer.from('cross-model-tool-signature').toString('base64')
 
-for (const [from, to] of [
-  [CARBON_MODEL, CARBON_MODEL], [MODEL, CARBON_MODEL], [GOOGLE_API_MODEL, GOOGLE_API_CARBON_MODEL],
-  [HYDROGEN_MODEL, HYDROGEN_MODEL], [HYDROGEN_MODEL, CARBON_MODEL], [GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL],
-  [NEON_MODEL, NEON_MODEL], [GOOGLE_API_NEON_MODEL, GOOGLE_API_NEON_MODEL],
-  [NEON_MODEL, HYDROGEN_MODEL], [HYDROGEN_MODEL, NEON_MODEL],
-  [NEON_MODEL, CARBON_MODEL], [MODEL, NEON_MODEL],
-  [GOOGLE_API_MODEL, GOOGLE_API_NEON_MODEL], [NEON_MODEL, GOOGLE_API_NEON_MODEL],
+for (const [from, to, expectNative] of [
+  [CARBON_MODEL, CARBON_MODEL, true],
+  [MODEL, MODEL, true],
+  [GOOGLE_API_MODEL, GOOGLE_API_MODEL, true],
+  [MODEL, CARBON_MODEL, true],
+  [GOOGLE_API_MODEL, GOOGLE_API_CARBON_MODEL, true],
+  [HYDROGEN_MODEL, HYDROGEN_MODEL, true],
+  [HYDROGEN_MODEL, CARBON_MODEL, false],
+  [GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, false],
+  [NEON_MODEL, NEON_MODEL, true],
+  [GOOGLE_API_NEON_MODEL, GOOGLE_API_NEON_MODEL, true],
+  [NEON_MODEL, HYDROGEN_MODEL, false],
+  [HYDROGEN_MODEL, NEON_MODEL, false],
+  [NEON_MODEL, CARBON_MODEL, false],
+  [MODEL, NEON_MODEL, false],
+  [GOOGLE_API_MODEL, GOOGLE_API_NEON_MODEL, false],
+  [NEON_MODEL, GOOGLE_API_NEON_MODEL, false],
+  [MODEL, GOOGLE_API_CARBON_MODEL, false],
+  [GOOGLE_API_MODEL, CARBON_MODEL, false],
 ]) test('generate-content signed tool history ' + from + ' -> ' + to, async () => {
   const a = createArgonAdapter(ctx, officialConfig)
   const user = createUserMessage({ content: [{ type: 'text', text: 'fixture' }], source: { kind: 'user' } })
@@ -1227,12 +1287,12 @@ for (const [from, to] of [
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop', JSON.stringify(chunks.at(-1)))
     const body = wire.at(-1).body
     const parts = body.contents.flatMap(row => row.parts)
-    if (from === to) {
-      // 同模型续接：签名与原生工具往返都必须保留。
+    if (expectNative) {
+      // 同模型或 Carbon 承载的旧 Argon 会话续接：签名与原生工具往返都必须保留。
       assert.equal(parts.find(part => part.functionCall)?.thoughtSignature, crossSignature)
       assert.equal(JSON.stringify(parts).includes('[Previously executed tool'), false)
     } else {
-      // 跨官方模型（Argon ↔ Carbon ↔ Hydrogen、Vertex ↔ Gemini API）时签名被摘掉：必须降级成文本，绝不发裸 functionCall。
+      // 跨官方模型/跨通道时签名被摘掉：必须降级成文本，绝不发裸 functionCall。
       assert.equal(parts.some(part => part.functionCall || part.functionResponse), false)
       assert.equal(JSON.stringify(body).includes(crossSignature), false)
       assert.equal(JSON.stringify(body).includes('private reasoning fixture'), false)
@@ -1241,6 +1301,132 @@ for (const [from, to] of [
       assert.ok(text.includes('[Historical result of tool call ' + call.id))
     }
   } finally { customResponder = null }
+})
+
+test('legacy Argon GenerateContent preserves Carbon-backed tool loops while still degrading genuine pre-upgrade Argon history, and Google-only legacy config routes cleanly', async () => {
+  // 1) Google-only legacy host config (only gemini-4-argon under google) enables Google Carbon and serves legacy gemini-4-argon-google cleanly.
+  const googleOnlyCtx = {
+    get: k => {
+      if (k === 'launchEnvironment') return { get: n => n === 'GOOGLE_API_KEY' ? { value: 'fixture-google-only' } : undefined }
+      if (k === 'configEditor') return {
+        entries: () => [{
+          options: {
+            id: 'llm-pi-ai',
+            config: {
+              providers: {
+                google: { apiKeyEnv: 'GOOGLE_API_KEY', models: [{ id: 'gemini-4-argon' }] },
+                'google-vertex': { models: [] },
+              },
+            },
+          },
+        }],
+      }
+    },
+  }
+  const googleOnlyAdapter = createArgonAdapter(googleOnlyCtx, config)
+  const listed = await googleOnlyAdapter.listModels(PROVIDER)
+  assert.deepEqual(listed.map(m => m.id), [GOOGLE_API_CARBON_MODEL])
+  const user1 = createUserMessage({ content: [{ type: 'text', text: 'start' }], source: { kind: 'user' } })
+  const user2 = createUserMessage({ content: [{ type: 'text', text: 'follow up' }], source: { kind: 'user' } })
+  const preUpgradeSig = Buffer.from('genuine-pre-upgrade-argon-sig').toString('base64')
+  const postUpgradeSig = Buffer.from('carbon-backed-legacy-session-sig').toString('base64')
+  let callStep = 0
+  customResponder = () => {
+    callStep += 1
+    const parts = callStep === 1
+      ? [
+          { text: 'carbon-backed thought', thought: true },
+          { functionCall: { id: 'live_call', name: 'echo', args: { value: 'hop1' } }, thoughtSignature: postUpgradeSig },
+        ]
+      : [{ text: 'final answer' }]
+    return sseResponse([{ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 5, thoughtsTokenCount: 2, totalTokenCount: 32 } }])
+  }
+  try {
+    // 2) Genuine pre-upgrade Argon assistant turn (replayState.response.model === 'gemini-4-argon-google') MUST degrade on Carbon-backed continuation.
+    const preUpgradeAssistant = {
+      id: 'pre-argon-1',
+      role: 'assistant',
+      source: {
+        kind: 'model',
+        provider: PROVIDER,
+        model: GOOGLE_API_MODEL,
+        replayState: {
+          response: {
+            version: 2,
+            api: 'google-generative-ai',
+            provider: PROVIDER,
+            model: GOOGLE_API_MODEL,
+            stopReason: 'toolUse',
+          },
+          blocks: [
+            { type: 'reasoning' },
+            { type: 'tool-call', thoughtSignature: preUpgradeSig },
+          ],
+        },
+      },
+      content: [
+        { type: 'reasoning', text: 'old argon thought' },
+        { type: 'tool-call', id: 'old_call', name: 'echo', arguments: JSON.stringify({ value: 'old' }) },
+      ],
+    }
+    const oldResult = createToolResultMessage({ callId: 'old_call', content: [{ type: 'text', text: 'old-ok' }], isError: false })
+
+    // Turn 1 after upgrade on the legacy gemini-4-argon-google session: degrades pre-upgrade Argon turn, issues new Carbon-backed tool-call.
+    const asm1 = new BlockAssembler()
+    const prepared = await googleOnlyAdapter.prepareCall(PROVIDER, GOOGLE_API_MODEL)
+    assert.equal(prepared.model.id, GOOGLE_API_MODEL)
+    for await (const c of prepared.stream({ ...req('medium', GOOGLE_API_MODEL), messages: [user1, preUpgradeAssistant, oldResult, user2], tools: crossTools })) {
+      asm1.push(c)
+    }
+    assert.ok(wire.at(-1).url.includes('generativelanguage.googleapis.com'))
+    assert.ok(wire.at(-1).url.includes('models/gemini-4-carbon:streamGenerateContent'))
+    const hop1Body = wire.at(-1).body
+    assert.equal(JSON.stringify(hop1Body).includes(preUpgradeSig), false, 'genuine pre-upgrade Argon signature must never be sent to Carbon')
+    assert.equal(JSON.stringify(hop1Body).includes('old argon thought'), false)
+    assert.ok(JSON.stringify(hop1Body).includes('[Previously executed tool echo; call old_call]'))
+
+    // Host records the new turn under source.model = 'gemini-4-argon-google' (normalized to session's requested model), while replayState.response.model = 'gemini-4-carbon-google'.
+    const liveAssistant = asm1.message({ provider: PROVIDER, model: GOOGLE_API_MODEL, replayState: asm1.replayState })
+    assert.equal(liveAssistant.source.model, GOOGLE_API_MODEL)
+    assert.equal(liveAssistant.source.replayState.response.model, GOOGLE_API_CARBON_MODEL)
+    const liveCall = liveAssistant.content.find(b => b.type === 'tool-call')
+    const liveResult = createToolResultMessage({ callId: liveCall.id, content: [{ type: 'text', text: 'live-ok' }], isError: false })
+
+    // Turn 2 (in-flight tool-loop hop 2 on the same legacy Argon session): pre-upgrade turn still degrades, brand-new Carbon-backed turn preserves native functionCall + thoughtSignature + thinking!
+    const hop2Chunks = await collect(prepared.stream({
+      ...req('medium', GOOGLE_API_MODEL),
+      messages: [user1, preUpgradeAssistant, oldResult, user2, liveAssistant, liveResult],
+      tools: crossTools,
+    }))
+    assert.equal(hop2Chunks.at(-1).reason.kind, 'stop')
+    const hop2Body = wire.at(-1).body
+    const hop2Parts = hop2Body.contents.flatMap(row => row.parts)
+    assert.equal(JSON.stringify(hop2Body).includes(preUpgradeSig), false, 'pre-upgrade Argon signature stays stripped')
+    const replayedFnCall = hop2Parts.find(p => p.functionCall?.id === liveCall.id)
+    assert.ok(replayedFnCall, 'brand-new Carbon-backed tool-call must replay natively without degradation')
+    assert.equal(replayedFnCall.thoughtSignature, postUpgradeSig)
+    assert.ok(hop2Parts.some(p => p.functionResponse?.id === liveCall.id), 'brand-new tool result must replay as native functionResponse')
+    assert.equal(JSON.stringify(hop2Body).includes('[Previously executed tool echo; call ' + liveCall.id + ']'), false)
+
+    // 3) Pre-upgrade Argon turn with NO replayState also degrades safely.
+    const noReplayArgon = {
+      id: 'pre-argon-no-replay',
+      role: 'assistant',
+      source: { kind: 'model', provider: PROVIDER, model: GOOGLE_API_MODEL },
+      content: [{ type: 'tool-call', id: 'legacy_noreplay', name: 'echo', arguments: JSON.stringify({ value: 'x' }) }],
+    }
+    const noReplayResult = createToolResultMessage({ callId: 'legacy_noreplay', content: [{ type: 'text', text: 'ok' }], isError: false })
+    const hop3Chunks = await collect(prepared.stream({
+      ...req('medium', GOOGLE_API_MODEL),
+      messages: [user1, noReplayArgon, noReplayResult],
+      tools: crossTools,
+    }))
+    assert.equal(hop3Chunks.at(-1).reason.kind, 'stop')
+    assert.equal(wire.at(-1).body.contents.flatMap(r => r.parts).some(p => p.functionCall), false)
+    assert.ok(JSON.stringify(wire.at(-1).body).includes('[Previously executed tool echo; call legacy_noreplay]'))
+  } finally {
+    customResponder = null
+  }
 })
 
 // —— 由已删除的 test/proxy-route.test.mjs 迁移：通用签名失效降级、历史污染清洗与 MALFORMED_FUNCTION_CALL 退避 ——
@@ -1356,13 +1542,17 @@ test('MALFORMED_FUNCTION_CALL retry automatically downgrades functionCallingConf
   }
 })
 
-test('official 8-model resolver and route detection reject preview variants and unknown non-empty IDs', () => {
+test('official 6-model resolver and route detection auto-route legacy Argon to Carbon and reject preview/unknown IDs', () => {
   assert.equal(isGoogleApiModel('models/gemini-4-neon-google'), true)
   assert.equal(isGoogleApiModel('MODELS/GEMINI-4-ARGON-GOOGLE'), true)
   assert.equal(isGoogleApiModel('gemini-4-neon-google-preview'), false)
-  assert.equal(officialUpstreamModel(undefined), MODEL)
-  assert.equal(officialUpstreamModel(null), MODEL)
-  assert.equal(officialUpstreamModel(''), MODEL)
+  assert.equal(officialUpstreamModel(undefined), CARBON_MODEL)
+  assert.equal(officialUpstreamModel(null), CARBON_MODEL)
+  assert.equal(officialUpstreamModel(''), CARBON_MODEL)
+  assert.equal(officialUpstreamModel(MODEL), CARBON_MODEL)
+  assert.equal(officialUpstreamModel(GOOGLE_API_MODEL), CARBON_MODEL)
+  assert.equal(officialUpstreamModel('models/gemini-4-argon'), CARBON_MODEL)
+  assert.equal(officialUpstreamModel('MODELS/GEMINI-4-ARGON-GOOGLE'), CARBON_MODEL)
   assert.equal(officialUpstreamModel('models/GEMINI-4-NEON-GOOGLE'), NEON_MODEL)
   assert.throws(() => officialUpstreamModel('gemini-4-neon-preview'), { code: 'UNKNOWN_MODEL' })
   assert.throws(() => officialUpstreamModel('unknown-model'), { code: 'UNKNOWN_MODEL' })
@@ -1385,7 +1575,8 @@ test('official 8-model resolver and route detection reject preview variants and 
   const detected = detectPiAiArgonRoutes(previewCtx)
   assert.equal(detected.hasGoogleNeon, false)
   assert.equal(detected.hasVertexHydrogen, false)
-  assert.equal(detected.hasVertexArgon, true)
+  assert.equal(detected.hasVertexCarbon, true)
+  assert.equal('hasVertexArgon' in detected, false)
 })
 
 test('narrowMaxReasoning, prepareCall target freeze, and dual-field validation reject invalid or conflicting reasoning before I/O', async () => {
@@ -2479,7 +2670,10 @@ test('officialUpstreamModel preserves LlmError contract and production module de
 
   const pureInput = await import('../interactions-input.js')
   assert.equal(pureInput.isGoogleApiModel, isGoogleApiModel)
-  assert.equal(pureInput.officialUpstreamModel(undefined), MODEL)
+  assert.equal(pureInput.DEFAULT_OFFICIAL_MODEL, CARBON_MODEL)
+  assert.equal(pureInput.officialUpstreamModel(undefined), CARBON_MODEL)
+  assert.equal(pureInput.officialUpstreamModel(MODEL), CARBON_MODEL)
+  assert.equal(pureInput.officialUpstreamModel(GOOGLE_API_MODEL), CARBON_MODEL)
   assert.equal(pureInput.officialUpstreamModel(GOOGLE_API_NEON_MODEL), NEON_MODEL)
   assert.throws(
     () => pureInput.officialUpstreamModel('gemini-4-neon-preview'),
@@ -2538,4 +2732,314 @@ test('officialUpstreamModel preserves LlmError contract and production module de
   }
   for (const v of files) if (!indices.has(v)) strongconnect(v)
   assert.deepEqual(cycles, [], `Unexpected circular dependencies: ${JSON.stringify(cycles)}`)
+})
+
+test('GenerateContent unconditionally strips explicit cachedContent / cached_content for ALL Gemini 4 models (Carbon, Hydrogen, Neon, deprecated Argon, native patch)', async () => {
+  const allOfficialConfig = {
+    ...config,
+    routes: {
+      hasVertexCarbon: true,
+      hasGoogleCarbon: true,
+      hasVertexHydrogen: true,
+      hasGoogleHydrogen: true,
+      hasVertexNeon: true,
+      hasGoogleNeon: true,
+    },
+  }
+  const a = createArgonAdapter(ctx, allOfficialConfig)
+  const providerObj = a.inner.current().profiles.get(PROVIDER).piProvider
+  const providerModels = new Map(providerObj.getModels().map(m => [m.id, m]))
+  assert.deepEqual([...providerModels.keys()], [
+    CARBON_MODEL,
+    HYDROGEN_MODEL,
+    NEON_MODEL,
+    GOOGLE_API_CARBON_MODEL,
+    GOOGLE_API_HYDROGEN_MODEL,
+    GOOGLE_API_NEON_MODEL,
+  ])
+  mode = 'text'
+  try {
+    for (const model of [
+      CARBON_MODEL,
+      GOOGLE_API_CARBON_MODEL,
+      HYDROGEN_MODEL,
+      GOOGLE_API_HYDROGEN_MODEL,
+      NEON_MODEL,
+      GOOGLE_API_NEON_MODEL,
+    ]) {
+      const callerExtra = {
+        cachedContent: 'cachedContents/extra-top',
+        cached_content: 'cachedContents/extra-top-snake',
+        retainedFlag: 'keep-me',
+        generationConfig: {
+          cachedContent: 'cachedContents/extra-gen',
+          cached_content: 'cachedContents/extra-gen-snake',
+          customInner: 1,
+        },
+        generation_config: {
+          cachedContent: 'cachedContents/extra-gen-snake-outer',
+          cached_content: 'cachedContents/extra-gen-snake-inner',
+          customSnake: 2,
+        },
+      }
+      const spec = providerModels.get(model)
+      let onPayloadCalled = false
+      const events = []
+      const stream = providerObj.streamSimple(
+        spec,
+        { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] },
+        {
+          apiKey: 'fixture-vertex-key',
+          env: { __GOOGLE_API_KEY__: 'fixture-google-key', GOOGLE_CLOUD_API_KEY: 'fixture-vertex-key' },
+          reasoning: 'medium',
+          onPayload: payload => {
+            onPayloadCalled = true
+            return {
+              ...payload,
+              cachedContent: 'cachedContents/top-camel',
+              cached_content: 'cachedContents/top-snake',
+              config: {
+                ...payload.config,
+                cachedContent: 'cachedContents/cfg-camel',
+                cached_content: 'cachedContents/cfg-snake',
+                httpOptions: {
+                  ...(payload.config?.httpOptions ?? {}),
+                  extraBody: callerExtra,
+                },
+              },
+            }
+          },
+        },
+      )
+      for await (const ev of stream) events.push(ev)
+      assert.equal(onPayloadCalled, true, `onPayload must execute for ${model}`)
+      assert.equal(events.at(-1).type, 'done', `model ${model} must succeed`)
+      const sentBody = wire.at(-1).body
+      const serialized = JSON.stringify(sentBody)
+      assert.equal(serialized.includes('cachedContent'), false, `${model} leaked cachedContent`)
+      assert.equal(serialized.includes('cached_content'), false, `${model} leaked cached_content`)
+      assert.equal(sentBody.retainedFlag, 'keep-me')
+      // Caller extraBody must never be mutated.
+      assert.equal(callerExtra.cachedContent, 'cachedContents/extra-top')
+      assert.equal(callerExtra.cached_content, 'cachedContents/extra-top-snake')
+      assert.equal(callerExtra.generationConfig.cachedContent, 'cachedContents/extra-gen')
+      assert.equal(callerExtra.generation_config.cached_content, 'cachedContents/extra-gen-snake-inner')
+    }
+
+    // Native installGemini4PiAiPatch also strips explicit cache on Carbon & auto-routes legacy Argon to Carbon.
+    const unpatch = installGemini4PiAiPatch()
+    try {
+      const baseGoogle = googleProvider()
+      for (const [nativeId, expectedUpstream] of [[CARBON_MODEL, CARBON_MODEL], [MODEL, CARBON_MODEL]]) {
+        const rawModel = {
+          id: nativeId,
+          name: nativeId,
+          provider: 'google',
+          api: 'google-generative-ai',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          reasoning: false,
+          input: ['text'],
+          contextWindow: 1048576,
+          maxTokens: 65536,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        }
+        const piProvider = { ...baseGoogle, id: 'google', name: 'Google', getModels: () => [rawModel] }
+        const profiles = new Map([['google', {
+          provider: 'google',
+          displayName: 'Google',
+          piProvider,
+          reasoning: 'medium',
+          streamIdleTimeoutMs: 300000,
+          maxRequestImageBytes: 20971520,
+          requestImagePixelBudget: 4194304,
+          requestImageMaxBytes: 1048576,
+          retryPolicy: resolveRetryPolicy(undefined, 'test'),
+          modelErrors: new Map(),
+          configuredMaxTokens: new Map([[nativeId, 65536]]),
+        }]])
+        const piAdapter = new PiAiAdapter({
+          profiles: () => profiles,
+          resolveApiKey: async () => 'fixture-google-api-key',
+          auth: { authContext: { env: async () => undefined, fileExists: async () => false } },
+        })
+        piAdapter.current()
+        let nativePayloadCalled = false
+        const events = []
+        for await (const ev of piProvider.streamSimple(rawModel, { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] }, {
+          apiKey: 'fixture-google-api-key',
+          reasoning: 'high',
+          onPayload: p => {
+            nativePayloadCalled = true
+            return {
+              ...p,
+              cachedContent: 'cachedContents/native-top',
+              cached_content: 'cachedContents/native-top-snake',
+              config: {
+                ...p.config,
+                cachedContent: 'cachedContents/native-cfg',
+                cached_content: 'cachedContents/native-cfg-snake',
+                httpOptions: { extraBody: { cachedContent: 'cachedContents/native-eb', cached_content: 'cachedContents/native-eb-snake', keepNative: true } },
+              },
+            }
+          },
+        })) events.push(ev)
+        assert.equal(nativePayloadCalled, true)
+        assert.equal(events.at(-1).type, 'done')
+        assert.ok(wire.at(-1).url.includes(`models/${expectedUpstream}:streamGenerateContent`))
+        const serialized = JSON.stringify(wire.at(-1).body)
+        assert.equal(serialized.includes('cachedContent'), false)
+        assert.equal(serialized.includes('cached_content'), false)
+        assert.equal(wire.at(-1).body.keepNative, true)
+      }
+    } finally {
+      unpatch()
+    }
+  } finally {
+    mode = 'tool'
+  }
+})
+
+test('canonicalizeJsonKeys sorts object keys deterministically with cycle/depth safety, array order preservation, and no mutation', async () => {
+  const schemaA = {
+    type: 'object',
+    required: ['z_field', 'a_field'],
+    properties: {
+      z_field: {
+        description: 'z desc',
+        type: 'string',
+        enum: ['zebra', 'alpha', 'middle'],
+      },
+      a_field: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          second: { minimum: 0, type: 'number', nullable: null, flag: false, emptyStr: '', emptyArr: [], emptyObj: {} },
+          first: { anyOf: [{ description: 'text', type: 'string' }, { minimum: 1, type: 'integer' }] },
+        },
+      },
+    },
+  }
+  const schemaB = {
+    properties: {
+      a_field: {
+        properties: {
+          first: { anyOf: [{ type: 'string', description: 'text' }, { type: 'integer', minimum: 1 }] },
+          second: { emptyObj: {}, emptyArr: [], emptyStr: '', flag: false, nullable: null, type: 'number', minimum: 0 },
+        },
+        additionalProperties: false,
+        type: 'object',
+      },
+      z_field: {
+        enum: ['zebra', 'alpha', 'middle'],
+        type: 'string',
+        description: 'z desc',
+      },
+    },
+    required: ['z_field', 'a_field'],
+    type: 'object',
+  }
+  const snapshotA = JSON.stringify(schemaA)
+  const canonA = canonicalizeJsonKeys(schemaA)
+  const canonB = canonicalizeJsonKeys(schemaB)
+  assert.equal(JSON.stringify(canonA), JSON.stringify(canonB))
+  assert.equal(JSON.stringify(schemaA), snapshotA, 'must never mutate caller input')
+  assert.deepEqual(canonA.required, ['z_field', 'a_field'], 'must preserve required array order')
+  assert.deepEqual(canonA.properties.z_field.enum, ['zebra', 'alpha', 'middle'], 'must preserve enum array order')
+  assert.deepEqual(canonA.properties.a_field.properties.first.anyOf.map(x => x.type), ['string', 'integer'], 'must preserve anyOf array order')
+  assert.deepEqual(Object.keys(canonA), ['properties', 'required', 'type'])
+  assert.deepEqual(Object.keys(canonA.properties), ['a_field', 'z_field'])
+  assert.equal(canonA.properties.a_field.properties.second.nullable, null)
+  assert.equal(canonA.properties.a_field.properties.second.flag, false)
+  assert.equal(canonA.properties.a_field.properties.second.emptyStr, '')
+
+  // Shared DAG reference (non-cyclic) must be canonicalized in every branch.
+  const sharedLeaf = { z: 1, a: 2 }
+  const dag = canonicalizeJsonKeys({ b: sharedLeaf, a: sharedLeaf })
+  assert.deepEqual(Object.keys(dag.a), ['a', 'z'])
+  assert.deepEqual(Object.keys(dag.b), ['a', 'z'])
+  assert.notEqual(dag.a, sharedLeaf)
+  assert.deepEqual(Object.keys(sharedLeaf), ['z', 'a'])
+
+  // Literal "__proto__" key stays own enumerable data property without prototype pollution.
+  const protoInput = JSON.parse('{"z":1,"__proto__":{"b":2,"a":1}}')
+  const protoOut = canonicalizeJsonKeys(protoInput)
+  assert.equal(Object.getPrototypeOf(protoOut), Object.prototype)
+  assert.deepEqual(Object.keys(protoOut), ['__proto__', 'z'])
+  assert.deepEqual(Object.keys(protoOut['__proto__']), ['a', 'b'])
+
+  // Cycle safety & depth safety: terminate cleanly without stack overflow or dropping fields.
+  const cyclic = { z: 1, a: 2 }
+  cyclic.self = cyclic
+  const canonCyclic = canonicalizeJsonKeys(cyclic)
+  assert.deepEqual(Object.keys(canonCyclic), ['a', 'self', 'z'])
+  assert.equal(canonCyclic.self, cyclic)
+
+  const cyclicArr = [1]
+  cyclicArr.push(cyclicArr)
+  const canonCyclicArr = canonicalizeJsonKeys(cyclicArr)
+  assert.equal(canonCyclicArr[0], 1)
+  assert.equal(canonCyclicArr[1], cyclicArr)
+
+  const deep = { z: { y: { x: { b: 1, a: 2 } } } }
+  const limited = canonicalizeJsonKeys(deep, 2)
+  assert.deepEqual(Object.keys(limited.z.y.x), ['b', 'a'], 'beyond maxDepth stops cleanly without dropping fields')
+
+  // Non-plain objects pass through intact.
+  const now = new Date('2026-12-05T00:00:00Z')
+  assert.equal(canonicalizeJsonKeys({ t: now }).t, now)
+
+  // End-to-end GenerateContent wire test: both parametersJsonSchema (default) and parameters (explicit onPayload).
+  const a = createArgonAdapter(ctx, { ...config, routes: { hasVertexCarbon: true } })
+  mode = 'text'
+  try {
+    await collect(a.stream({
+      ...req('medium', CARBON_MODEL),
+      tools: [{ name: 'mcp_tool', description: 'MCP', parameters: schemaA }],
+    }))
+    const wireA = JSON.stringify(wire.at(-1).body.tools)
+
+    await collect(a.stream({
+      ...req('medium', CARBON_MODEL),
+      tools: [{ name: 'mcp_tool', description: 'MCP', parameters: schemaB }],
+    }))
+    const wireB = JSON.stringify(wire.at(-1).body.tools)
+    assert.equal(wireA, wireB, 'GenerateContent tools JSON must be byte-identical regardless of input schema key order')
+    assert.deepEqual(
+      Object.keys(wire.at(-1).body.tools[0].functionDeclarations[0].parametersJsonSchema.properties),
+      ['a_field', 'z_field'],
+    )
+    assert.deepEqual(
+      wire.at(-1).body.tools[0].functionDeclarations[0].parametersJsonSchema.required,
+      ['z_field', 'a_field'],
+    )
+
+    // Also verify functionDeclarations[].parameters (when provided directly in onPayload via piProvider.streamSimple).
+    const providerObj = a.inner.current().profiles.get(PROVIDER).piProvider
+    const carbonSpec = providerObj.getModels().find(m => m.id === CARBON_MODEL)
+    const rawParams = { type: 'OBJECT', required: ['b', 'a'], properties: { b: { type: 'STRING' }, a: { type: 'INTEGER' } } }
+    const directEvents = []
+    for await (const ev of providerObj.streamSimple(
+      carbonSpec,
+      { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] },
+      {
+        apiKey: 'fixture-vertex-key',
+        env: { GOOGLE_CLOUD_API_KEY: 'fixture-vertex-key' },
+        reasoning: 'medium',
+        onPayload: payload => ({
+          ...payload,
+          config: {
+            ...payload.config,
+            tools: [{ functionDeclarations: [{ name: 'legacy_param_tool', description: 'd', parameters: rawParams }] }],
+          },
+        }),
+      },
+    )) directEvents.push(ev)
+    assert.equal(directEvents.at(-1).type, 'done')
+    const decl = wire.at(-1).body.tools[0].functionDeclarations[0]
+    assert.deepEqual(Object.keys(decl.parameters.properties), ['a', 'b'])
+    assert.deepEqual(decl.parameters.required, ['b', 'a'])
+    assert.deepEqual(Object.keys(rawParams.properties), ['b', 'a'], 'must not mutate caller parameters')
+  } finally {
+    mode = 'tool'
+  }
 })
