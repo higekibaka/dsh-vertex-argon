@@ -4,11 +4,11 @@
 
 **面向 [DeepSeek Harness](<https://github.com/deepseek-ai/deepseek-harness>) 的 Google 官方双通道（Vertex AI + Gemini Developer API）Gemini 4 适配器，原生支持 Argon、Carbon、Hydrogen 与 Neon 八模型路由、GenerateContent / Interactions 双协议、65K+ 多跳长解码与请求级诊断。**
 
-- **当前版本**：`2.4.1`（[CHANGELOG.md](<CHANGELOG.md>)）
+- **当前版本**：`2.5.0`（[CHANGELOG.md](<CHANGELOG.md>)）
 - **npm 包名**：`dsh-vertex-argon`（保留既有包名、官方通道路由与本地存储域 ID，官方通道用户可直接原地升级；`2.0.0` 已移除 `1.6.x` 非官方反代通道）
 - **运行要求**：DSH `>=0.2.0-rc.2`，Node.js `^22.19.0 || >=24.0.0`（见 [package.json](<package.json>)）
 
-[快速开始](<#快速开始>) · [双官方通道与八模型](<#双官方通道与八模型>) · [GenerateContent 长解码](<#generatecontent长解码与四项韧性机制>) · [Interactions 韧性与 Tool Retrieval](<#interactions韧性加固与-tool-retrieval>) · [Gemini API 文件切片](<#gemini-api-显式文件切片>) · [配置速查](<#完整配置15-项>) · [诊断与工具](<#gemini-4-诊断与-argon_inspect-工具>) · [长解码实测参考](<#历史实测参考奥德赛七号全年舰长日志>)
+[快速开始](<#快速开始>) · [双官方通道与八模型](<#双官方通道与八模型>) · [GenerateContent 长解码](<#generatecontent长解码与四项韧性机制>) · [Interactions 韧性、mid-conversation 热更新与 Tool Retrieval](<#interactions韧性加固原生-mid-conversation-热更新与-tool-retrieval>) · [Gemini API 文件切片](<#gemini-api-显式文件切片>) · [配置速查](<#完整配置15-项>) · [诊断与工具](<#gemini-4-诊断与-argon_inspect-工具>) · [长解码实测参考](<#历史实测参考奥德赛七号全年舰长日志>)
 
 ---
 
@@ -16,7 +16,7 @@
 
 - **双官方通道 × 八模型路由**：同时接入 Google Cloud **Vertex AI**（`gemini-4-argon` / `gemini-4-carbon` / `gemini-4-hydrogen` / `gemini-4-neon`）与 **Gemini Developer API**（`gemini-4-argon-google` / `gemini-4-carbon-google` / `gemini-4-hydrogen-google` / `gemini-4-neon-google`），两通道凭据与网关严格隔离，绝不暗中互借或静默回退。
 - **65K+ 多跳长解码与流自愈**：单跳上限 `65,536` tokens，最大输出预算可达 `1,048,576`（最多 32 跳）；首个检查点前实时流式输出，支持检查点尾段回滚续传、逐跳四阶段超时看门狗、零交付首包重试、仅思考结束单次续答自愈，以及 `MALFORMED_FUNCTION_CALL` 后 `VALIDATED` → `AUTO` 工具模式自动退避。
-- **Interactions 协议、韧性加固与 Tool Retrieval**：支持前台流式及显式授权后的云端后台执行；内置 `creating` 预写防重计费锁、`last_event_id` 断点续读、`2026-05-20` 独立生命周期事件兼容、同会话历史死锁非流式对账、逐跳分阶段看门狗、无状态建连阶段重试、`validated` → `auto` 400 自动退避、非 2xx 安全白名单错误提取、多态步骤/内容块带签名回放，以及面向 Gemini API 四模型（Argon / Carbon / Hydrogen / Neon）的服务端 Tool Retrieval（`tool_search` + `defer_loading`）。
+- **Interactions 协议、韧性加固、原生 mid-conversation 热更新与 Tool Retrieval**：支持前台流式及显式授权后的云端后台执行；内置 `creating` 预写防重计费锁、`last_event_id` 断点续读、`2026-05-20` 独立生命周期事件兼容、同会话历史死锁非流式对账、逐跳分阶段看门狗、无状态建连阶段重试、`validated` → `auto` 400 自动退避、非 2xx 安全白名单错误提取、多态步骤/内容块带签名回放；面向 Gemini API 四模型（Argon / Carbon / Hydrogen / Neon）同时提供 `systemPromptUpdate` / `toolUpdate: 'in-history'` 原生 mid-conversation `system_input` + `added_tools` / `removed_tools` 热更新，以及服务端 Tool Retrieval（`tool_search` + `defer_loading`）。
 - **签名保真与跨模型安全降级**：完整保留并回放 `thoughtSignature` / `thought_signature`（含无文本独立签名块）；Argon / Carbon 原生映射 `low` / `medium` / `high` 三档（`max` 收敛为 `high`），Hydrogen / Neon 额外放行 `xhigh` 第四档（`max` 收敛为 `xhigh` 并剥离显式 `cachedContent` / `cached_content`，永不下发 `thinkingBudget`）；在 Argon ↔ Carbon ↔ Hydrogen ↔ Neon 或跨通道切换时自动将旧工具历史安全降级为文本记录并清洗污染块。
 - **Gemini API 显式文件切片（双协议对等）**：默认关闭；显式开启 `allowGeminiFilesApi` 后热注册延迟工具 `argon_slice_file`，支持在 Gemini API 官方四模型（`*-google`）的 Interactions（`v1beta`）与 GenerateContent 双协议下对 PDF、Microsoft Office / OpenDocument 文档、电子表格、视频与音频按页码/表格范围/时间窗/内容层/分辨率切片读取，仅按所切片段计费，支持 48h 去重复用与 6 切片活跃窗口自动卸载；Vertex AI 通道不受影响。
 - **Gemini 4 诊断面板与只读工具**：在右侧栏、会话详情页与单条回复底部提供请求摘要、基础 Token 水位（严格区分首跳上下文水位与跨跳累计用量）、11 列逐跳轨迹、分页原始响应证据、云端 Interaction ID 只读查询与全局恢复锁管理，并向智能体提供延迟加载的只读工具 `argon_inspect`。
@@ -87,9 +87,9 @@ dsh plugin --profile desktop add dsh-vertex-argon
 
 ---
 
-## Interactions：韧性加固与 Tool Retrieval
+## Interactions：韧性加固、原生 mid-conversation 热更新与 Tool Retrieval
 
-Interactions 协议除云端后台恢复（`creating` 预写锁、`last_event_id` 断点续读与非流式僵尸锁对账）外，同步内置四项协议韧性机制与 Google Tool Retrieval 按需工具检索能力（完整契约见 [协议合同](<docs/implementation/DECISIONS.md>)）：
+Interactions 协议除云端后台恢复（`creating` 预写锁、`last_event_id` 断点续读与非流式僵尸锁对账）外，同步内置四项协议韧性机制、Interactions `v1beta` 原生 mid-conversation 系统提示与工具热更新，以及 Google Tool Retrieval 按需工具检索能力（完整契约见 [协议合同](<docs/implementation/DECISIONS.md>)）：
 
 ### 四项韧性加固
 
@@ -98,17 +98,21 @@ Interactions 协议除云端后台恢复（`creating` 预写锁、`last_event_id
 3. **无状态建连阶段重试**：当 `store: false` 且未开启后台执行（`!interactionsBackground`）时，仅在 **`create` 请求建立阶段** 遇到可恢复错误（如 HTTP `408`/`429`/`5xx` 或建连超时等未建连瞬态网络错误，且服务端建议等待 `<= 60s`）才重发 `create`（至多 3 次，诊断标记 `retry-initial`）；一旦已收到 HTTP `200 text/event-stream` 响应头进入流阶段，断流不再重发 `create` POST；`store: true` 或后台模式下同样严禁重发，避免重复计费。
 4. **`validated` → `auto` 400 自动退避与多态步骤回放**：含工具请求默认使用 `tool_choice: 'validated'`；若未显式指定 `toolChoice` 且首次 `create` 远端未建单前直接返回 HTTP `400`（排除 `MODEL_NOT_FOUND`），自动退避为 `'auto'` 并同步剥离服务端 `tool_search` 与所有 `defer_loading` / `short_description` 重试 1 次（`retry-original`）。状态机同时完整保留 `tool_search_call`、`tool_search_result`、`processing_call`、`processing_result` 与 `image`/`audio`/`document`/`video` 非文本块及签名用于无状态回放，且不向宿主发送伪造工具调用。
 
+### 原生 mid-conversation 系统提示与工具热更新（`in-history`）
+
+在 Gemini API + Interactions `v1beta` 下，本适配器对官方四模型（Argon / Carbon / Hydrogen / Neon）同时声明 `systemPromptUpdate: 'in-history'` 与 `toolUpdate: 'in-history'`：宿主会把首轮之后的 `system` / `developer` 消息以 `system_input` 步骤下发，并把工具增删编码为 `added_tools` / `removed_tools`。首轮（首条 `user` 之前）的系统提示仍归顶层 `system_instruction`；首条 `user` 之后相邻的多条 `system` / `developer` 会合并为唯一 1 条紧贴对应 `user_input` 之前的 `system_input`，工具循环中途的变更延后到下一处合法 `user_input` 前合并；请求绝对尾部没有后续 `user` 时不再冒发悬空 `system_input`，而是把文本与移除提示放入尾部 `<system-reminder>` `user_input`，并把全新工具安全提升进顶层 `tools`。三条上游 HTTP `400` 红线由静态切分与离线单测双锁死：每轮至多 1 条且必须紧贴 `user_input` 之前；除同一 step 先删后增的原地替换外，`added_tools` 中的工具名不与顶层 `tools` 重叠；顶层 `tools` 持续保留首轮基线（含已进入 `removed_tools` 的工具），且 `removed_tools` 必须为 `[{ type: 'function', name }]` 对象数组。`interactionsToolRetrieval: 'off'` 只关闭服务端 `tool_search` / `defer_loading` / `short_description`，不关闭 `in-history` 热更新；Vertex AI、GenerateContent 与显式锁定 `/v1/interactions` 的网关不声明这两个字段，完整保持旧全量加载与顶层 `system_instruction` 路径。
+
 ### Tool Retrieval 三档模式与模型/通道适用矩阵
 
 本适配器仅支持 DSH 本地 `function` 工具（含宿主桥接的 `mcp__*` 函数工具）与服务端 `{"type": "tool_search"}`；显式传入原生远端 `mcp_server` 工具或客户端模式 `execution: "client"` 的 `tool_search` 均会在发包前直接拒绝。`interactionsToolRetrieval` 支持三档配置（默认 `explicit`）：
 
 - **`off`（关闭）**：剥离输入工具上的 `deferLoading` / `shortDescription`，按常规全量声明发送。
-- **`explicit`（按工具声明延迟 · 默认）**：仅对显式声明 `deferLoading: true` 的工具（如只读工具 `argon_inspect`）输出 `defer_loading: true`，并在存在延迟工具时于 `tools` 首位自动注入唯一服务端 `{"type": "tool_search"}`；同时向宿主声明 `toolUpdate: 'addition-only'` 保留延迟标记，并过滤已延迟工具的 `developer` `tool-addition` 避免污染 `system_instruction`。
+- **`explicit`（按工具声明延迟 · 默认）**：仅对显式声明 `deferLoading: true` 的工具（如只读工具 `argon_inspect`）输出 `defer_loading: true`，并在存在延迟工具时于 `tools` 首位自动注入唯一服务端 `{"type": "tool_search"}`；宿主侧由 `systemPromptUpdate` / `toolUpdate: 'in-history'` 保留延迟标记与工具热更新语义，中途新增的延迟工具通过 `system_input.added_tools` 下发并带 `defer_loading`，不再写入 `system_instruction`。
 - **`auto`（自动延迟外部与 MCP 工具）**：除显式 `deferLoading: true` 外，当工具总数 `>= 2` 时对未显式设 `deferLoading: false` 的外部/MCP/插件长尾工具自动标记 `defer_loading: true`。
 
 | 官方通道 `route` | 协议 | 模型 | Tool Retrieval 行为 |
 |---|---|---|---|
-| `google-generative-ai` | `interactions`（`v1beta`） | `gemini-4-argon-google` / `gemini-4-carbon-google` / `gemini-4-hydrogen-google` / `gemini-4-neon-google` | 支持（`explicit` / `auto` 下向宿主声明 `toolUpdate: 'addition-only'` 并注入服务端 `tool_search`；若自定义网关 URL 显式锁定 `/v1/interactions` 非 `v1beta`，则自动回退常规全量模式） |
+| `google-generative-ai` | `interactions`（`v1beta`） | `gemini-4-argon-google` / `gemini-4-carbon-google` / `gemini-4-hydrogen-google` / `gemini-4-neon-google` | 支持（向宿主声明 `systemPromptUpdate` / `toolUpdate: 'in-history'` 原生 `system_input` 热更新；`explicit` / `auto` 另注入服务端 `tool_search`；`off` 保留 `in-history` 但剥离 `tool_search` / `defer_loading` / `short_description`；若自定义网关 URL 显式锁定 `/v1/interactions` 非 `v1beta`，则自动回退常规全量模式） |
 | `google-vertex` | `interactions` | 全部四模型 | 自动回退常规全量加载（Vertex AI 文档尚未背书，不会触发上游 `400`） |
 | 任一官方通道 | `generate-content` | 全部八模型 | 不适用（Google Tool Retrieval 仅 Interactions `v1beta` 支持） |
 
@@ -147,7 +151,7 @@ Interactions 协议除云端后台恢复（`creating` 预写锁、`last_event_id
 | 协议与服务层级 | `vertexPaygoOnly` | `false` | 仅为 Vertex AI GenerateContent 附加 PayGo 共享池请求头 |
 | Interactions 后台、工具检索与文件切片 | `allowInteractionStorage` | `false` | 允许向 Google 发送 `store: true` 云端存储许可（后台模式前置条件） |
 | Interactions 后台、工具检索与文件切片 | `interactionsBackground` | `false` | 启用 Interactions 云端后台执行与断点恢复 |
-| Interactions 后台、工具检索与文件切片 | `interactionsToolRetrieval` | `explicit` | `off` / `explicit` / `auto`；仅 Gemini API + Interactions `v1beta` 下的全系四模型（Argon / Carbon / Hydrogen / Neon）生效，Vertex AI 与显式锁定 `/v1/interactions` 的自定义网关自动回退全量加载 |
+| Interactions 后台、工具检索与文件切片 | `interactionsToolRetrieval` | `explicit` | `off` / `explicit` / `auto`；仅 Gemini API + Interactions `v1beta` 下的全系四模型（Argon / Carbon / Hydrogen / Neon）生效；三档都保留 `systemPromptUpdate` / `toolUpdate: 'in-history'` 门控，`off` 只关闭 `tool_search` 与 `defer_loading` / `short_description`；Vertex AI 与显式锁定 `/v1/interactions` 的自定义网关自动回退全量加载 |
 | Interactions 后台、工具检索与文件切片 | `allowGeminiFilesApi` | `false` | 显式授权将本地文件上传至 Google Files API（云端托管最长 48 小时）并热注册 `argon_slice_file` 工具；仅 Gemini API 官方四模型生效，覆盖 Interactions（`v1beta`）与 GenerateContent 双协议 |
 | 诊断与高级 | `retainRawResponses` | `false` | 允许本地留存解析后的上游 JSON 响应帧（关闭不影响既有记录） |
 

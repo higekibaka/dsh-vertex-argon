@@ -15,9 +15,10 @@ import {
   defaultReasoningForModel,
   TOOL_RETRIEVAL_MODES,
   DEFAULT_TOOL_RETRIEVAL_MODE,
+  supportsInteractionsMidConvoUpdate,
   supportsInteractionsToolRetrieval,
 } from './interactions-input.js'
-export { isGoogleApiModel, TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsToolRetrieval } from './interactions-input.js'
+export { isGoogleApiModel, TOOL_RETRIEVAL_MODES, DEFAULT_TOOL_RETRIEVAL_MODE, supportsInteractionsMidConvoUpdate, supportsInteractionsToolRetrieval } from './interactions-input.js'
 import { createGoogleSignatureBridge } from './google-signatures.js'
 import { createInteractionQuery } from './interaction-query.js'
 import { interactionsEndpoint, inferInteractionsApiVersion } from './interaction-transport.js'
@@ -1177,8 +1178,8 @@ export class ArgonAdapter extends LlmAdapter {
     const route = isGoogleApiModel(model) ? 'google-generative-ai' : 'google-vertex'
     const protocol = route === 'google-generative-ai' ? cfg?.googleProtocol : cfg?.vertexProtocol
     const apiVersion = interactionsApiVersionForRoute(route, cfg?.routes)
-    if (provider === PROVIDER && supportsInteractionsToolRetrieval({ model, route, protocol, mode: cfg?.interactionsToolRetrieval, apiVersion })) {
-      return { ...resolved, toolUpdate: 'addition-only' }
+    if (provider === PROVIDER && supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })) {
+      return { ...resolved, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
     }
     return resolved
   }
@@ -1194,8 +1195,10 @@ export class ArgonAdapter extends LlmAdapter {
       : undefined
     if (provider === PROVIDER && protocol === 'interactions' && this.interactionHandler) {
       const apiVersion = interactionsApiVersionForRoute(route, cfg?.routes)
-      const toolRetrievalSupported = supportsInteractionsToolRetrieval({ model, route, protocol, mode: cfg?.interactionsToolRetrieval, apiVersion })
-      const preparedModel = toolRetrievalSupported ? { ...prepared.model, toolUpdate: 'addition-only' } : prepared.model
+      const midConvoSupported = supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })
+      const preparedModel = midConvoSupported
+        ? { ...prepared.model, systemPromptUpdate: 'in-history', toolUpdate: 'in-history' }
+        : prepared.model
       return {
         model: preparedModel,
         stream: options => {
@@ -1301,6 +1304,7 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       gn: detected.hasGoogleNeon,
       ge: detected.googleApiKeyEnv,
       gb: detected.googleBaseUrl,
+      gav: interactionsApiVersionForRoute('google-generative-ai', detected),
       vb: detected.vertexBaseUrl,
     })
     if (key === cachedKey && cachedProfiles) return cachedProfiles
@@ -1453,8 +1457,9 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
     for (let i = 0; i < models.length; i++) {
       const mProtocol = models[i].api === 'google-generative-ai' ? cfg.googleProtocol : cfg.vertexProtocol
       const mApiVersion = interactionsApiVersionForRoute(models[i].api, detected)
-      if (supportsInteractionsToolRetrieval({ model: models[i].id, route: models[i].api, protocol: mProtocol, mode: cfg.interactionsToolRetrieval, apiVersion: mApiVersion })) {
-        models[i].toolUpdate = 'addition-only'
+      if (supportsInteractionsMidConvoUpdate({ model: models[i].id, route: models[i].api, protocol: mProtocol, apiVersion: mApiVersion })) {
+        models[i].systemPromptUpdate = 'in-history'
+        models[i].toolUpdate = 'in-history'
       }
       models[i][MAX_TOKENS_CEILING] = cfg.explicitMaxTokensCap
       models[i] = freezeDescriptor(models[i])

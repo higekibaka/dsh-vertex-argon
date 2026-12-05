@@ -414,8 +414,8 @@ export async function* streamInteractions(options, settings) {
     if (type === 'step.start') {
       if (!Number.isSafeInteger(event.index) || event.index < 0 || event.index > 4095 || steps.has(event.index)) throw protocolError('Invalid or duplicate step.start.')
       const step = event.step
-      // Replayed user-input steps are structural markers with no model output.
-      if (validObject(step) && step.type === 'user_input') { steps.set(event.index, { kind: 'user_input', closed: false }); progressVersion++; return }
+      // Replayed user-input and system-input steps are structural markers with no model output.
+      if (validObject(step) && (step.type === 'user_input' || step.type === 'system_input')) { steps.set(event.index, { kind: step.type, closed: false }); progressVersion++; return }
       if (!validObject(step) || !SUPPORTED_STEP_TYPES.has(step.type)) throw protocolError('Unsupported Interactions step type; this adapter executes only DSH-declared local tools.')
       let stepBytes = 0
       if (step.signature !== undefined) {
@@ -559,7 +559,7 @@ export async function* streamInteractions(options, settings) {
     if (type === 'step.delta') {
       const state = stateFor(event.index), delta = event.delta
       if (!validObject(delta)) throw protocolError('Invalid step delta.')
-      if (state.kind === 'user_input') {
+      if (state.kind === 'user_input' || state.kind === 'system_input') {
         if (state.closed) throw protocolError('Received a delta for an already closed step.')
         return
       }
@@ -691,8 +691,8 @@ export async function* streamInteractions(options, settings) {
       const state = stateFor(event.index)
       if (state.closed) throw protocolError('Duplicate step.stop without a replay cursor.')
       state.closed = true; progressVersion++
-      if (state.kind !== 'user_input') progress.phaseHint = 'transition'
-      if (state.kind === 'user_input' || state.kind === 'tool_search_call' || state.kind === 'tool_search_result' || state.kind === 'processing_call' || state.kind === 'processing_result') return
+      if (state.kind !== 'user_input' && state.kind !== 'system_input') progress.phaseHint = 'transition'
+      if (state.kind === 'user_input' || state.kind === 'system_input' || state.kind === 'tool_search_call' || state.kind === 'tool_search_result' || state.kind === 'processing_call' || state.kind === 'processing_result') return
       if (state.kind === 'function_call') {
         try { state.args = state.argsText ? JSON.parse(state.argsText) : (state.argsValue ?? {}) } catch { state.invalidArguments = true }
         if (!validObject(state.args)) state.invalidArguments = true
@@ -934,7 +934,7 @@ export async function* streamInteractions(options, settings) {
     const content = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, block]) => block)
     const replaySteps = []
     if (status === 'completed' || status === 'requires_action') for (const [, state] of [...steps.entries()].sort((a, b) => a[0] - b[0])) {
-      if (state.kind === 'user_input') continue
+      if (state.kind === 'user_input' || state.kind === 'system_input') continue
       if (state.kind === 'thought') replaySteps.push({ type: 'thought', ...(state.signature ? { signature: state.signature } : {}), ...(state.contents?.length ? { summary: structuredClone(state.contents) } : {}) })
       else if (state.kind === 'model_output') replaySteps.push({ type: 'model_output', content: state.contents?.length ? structuredClone(state.contents) : [{ type: 'text', text: state.text }], ...(state.signature ? { signature: state.signature } : {}) })
       else if (state.kind === 'function_call') replaySteps.push({ type: 'function_call', id: state.callId, name: state.name, arguments: state.args, ...(state.signature ? { signature: state.signature } : {}) })

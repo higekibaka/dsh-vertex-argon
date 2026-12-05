@@ -2,6 +2,18 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.5.0] - 2026-12-05
+
+### Added
+- **Native Mid-Conversation System & Tool Updates via Interactions `v1beta` (`adapter.js`, `interactions-input.js`, `interactions.js`, `test/mid-conversation.test.mjs`)**:
+  - `supportsInteractionsMidConvoUpdate()` gates Gemini Developer API + Interactions `v1beta` + official Gemini 4 families (Argon / Carbon / Hydrogen / Neon, `models/` prefix and case-insensitive) and declares `systemPromptUpdate: 'in-history'` together with `toolUpdate: 'in-history'` from `getProfiles()`, `resolveModel()`, and `prepareCall()`; `getProfiles()` cache keys now include the Gemini-side Interactions `apiVersion`.
+  - Outbound requests now emit `system_input` steps with `added_tools` / `removed_tools` for mid-session prompt and tool-registry changes, with a two-layer baseline split (`options.toolHistory` when available, deterministic `(tools, messages)` fallback otherwise), an incremental add/remove state machine, a single in-place replace for removal-then-addition, duplicate/inactive filtering, and content-less pure tool updates.
+  - Startup pre-user system prompts stay in top-level `system_instruction`; adjacent mid-conversation `system` / `developer` messages merge into exactly one `system_input` directly before the matching `user_input` (including the DSH agent-loop shape that appends the developer change after the current user message); tool-loop interim changes are deferred; absolute-tail changes degrade into a `<system-reminder>` `user_input` while brand-new tools are promoted into top-level `tools`, so no dangling `system_input` ever triggers the upstream HTTP 400.
+  - `interactionsToolRetrieval: 'off'` only disables `tool_search` / `defer_loading` / `short_description`; it no longer disables the in-history capability. Vertex AI, GenerateContent, and `/v1/interactions` gateways keep the legacy full-load path with no declared fields.
+
+### Fixed
+- **Downgrade & Replay Coupling for `system_input` (`interactions-input.js`, `interactions.js`)**: `degradeToolSearchInputSteps()` passes `system_input` through untouched (never folding it into a model turn) and only strips `defer_loading` / `short_description` from `added_tools`; `downgradeToolChoiceToAuto()` preserves legal `system_input` steps while cleaning top-level tools; `generateContentHistory()` strips developer `tool-addition` / `tool-removal` blocks when switching protocols; `store: true` streaming replay skips `system_input` steps without raising `Unsupported Interactions step type` or polluting `replaySteps`.
+
 ## [2.4.1] - 2026-12-05
 
 ### Changed

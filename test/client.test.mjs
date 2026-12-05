@@ -770,9 +770,10 @@ test('Interactions Tool Retrieval defaults to explicit, switches cleanly across 
     assert.ok(hint,'tool retrieval hint must render')
     const hintText=hint.children.join('')
     assert.equal(hintText,r.dictionary.toolRetrievalHint)
-    for(const token of ['Gemini API','Interactions','v1beta','Argon','Carbon','Hydrogen','Neon','addition-only','tool_search','Vertex AI','/v1/interactions','400']){
+    for(const token of ['Gemini API','Interactions','v1beta','Argon','Carbon','Hydrogen','Neon','in-history','tool_search','Vertex AI','/v1/interactions','400']){
       assert.ok(hintText.includes(token),`${language} hint must mention ${token}`)
     }
+    assert.equal(hintText.includes('addition-only'),false,`${language} hint must not keep the stale addition-only wording`)
 
     for(const mode of ['off','auto','explicit']){
       const btn=toolRetrievalButton(r,mode)

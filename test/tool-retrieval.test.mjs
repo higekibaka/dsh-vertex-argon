@@ -142,21 +142,27 @@ test('resolveConfigValues reads interactionsToolRetrieval with explicit default 
   assert.throws(() => resolveConfigValues({ interactionsToolRetrieval: 123 }), { code: 'INVALID_CONFIG' })
 })
 
-test('adapter getProfiles cache key, resolveModel, and prepareCall expose toolUpdate: addition-only strictly for supported routes/models', async () => {
+test('adapter getProfiles cache key, resolveModel, and prepareCall declare systemPromptUpdate/toolUpdate in-history for supported routes/models', async () => {
   const liveCfg = baseCfg({ interactionsToolRetrieval: 'explicit' })
   const adapter = createArgonAdapter(ctx, () => liveCfg)
 
-  const checkModel = async (model, expectAdditionOnly) => {
+  const checkModel = async (model, expectInHistory) => {
     const resolved = await adapter.resolveModel(PROVIDER, model)
     const prepared = await adapter.prepareCall(PROVIDER, model)
     const profileModel = adapter.inner.current().profiles.get(PROVIDER).piProvider.getModels().find(m => m.id === model)
-    if (expectAdditionOnly) {
-      assert.equal(resolved.toolUpdate, 'addition-only', `resolveModel ${model}`)
-      assert.equal(prepared.model.toolUpdate, 'addition-only', `prepareCall ${model}`)
-      assert.equal(profileModel.toolUpdate, 'addition-only', `getProfiles ${model}`)
+    if (expectInHistory) {
+      assert.equal(resolved.systemPromptUpdate, 'in-history', `resolveModel ${model} systemPromptUpdate`)
+      assert.equal(resolved.toolUpdate, 'in-history', `resolveModel ${model}`)
+      assert.equal(prepared.model.systemPromptUpdate, 'in-history', `prepareCall ${model} systemPromptUpdate`)
+      assert.equal(prepared.model.toolUpdate, 'in-history', `prepareCall ${model}`)
+      assert.equal(profileModel.systemPromptUpdate, 'in-history', `getProfiles ${model} systemPromptUpdate`)
+      assert.equal(profileModel.toolUpdate, 'in-history', `getProfiles ${model}`)
     } else {
+      assert.equal(resolved.systemPromptUpdate, undefined, `resolveModel ${model} systemPromptUpdate`)
       assert.equal(resolved.toolUpdate, undefined, `resolveModel ${model}`)
+      assert.equal(prepared.model.systemPromptUpdate, undefined, `prepareCall ${model} systemPromptUpdate`)
       assert.equal(prepared.model.toolUpdate, undefined, `prepareCall ${model}`)
+      assert.equal(profileModel.systemPromptUpdate, undefined, `getProfiles ${model} systemPromptUpdate`)
       assert.equal(profileModel.toolUpdate, undefined, `getProfiles ${model}`)
     }
   }
@@ -171,14 +177,14 @@ test('adapter getProfiles cache key, resolveModel, and prepareCall expose toolUp
   await checkModel(HYDROGEN_MODEL, false)
   await checkModel(NEON_MODEL, false)
 
-  // Live toggle to 'off' invalidates getProfiles cache and removes toolUpdate immediately
+  // Live toggle to 'off' invalidates getProfiles but keeps the native in-history capability declared.
   liveCfg.interactionsToolRetrieval = 'off'
-  await checkModel(GOOGLE_API_MODEL, false)
-  await checkModel(GOOGLE_API_CARBON_MODEL, false)
-  await checkModel(GOOGLE_API_HYDROGEN_MODEL, false)
-  await checkModel(GOOGLE_API_NEON_MODEL, false)
+  await checkModel(GOOGLE_API_MODEL, true)
+  await checkModel(GOOGLE_API_CARBON_MODEL, true)
+  await checkModel(GOOGLE_API_HYDROGEN_MODEL, true)
+  await checkModel(GOOGLE_API_NEON_MODEL, true)
 
-  // Live toggle to 'auto' restores toolUpdate
+  // Live toggle to 'auto' keeps toolUpdate
   liveCfg.interactionsToolRetrieval = 'auto'
   await checkModel(GOOGLE_API_MODEL, true)
   await checkModel(GOOGLE_API_CARBON_MODEL, true)
@@ -624,9 +630,10 @@ test('end-to-end DSH LlmRuntime + projectToolUpdates preserves deferLoading for 
       const userMsg = { id: 'u-1', role: 'user', content: [{ type: 'text', text: 'hello' }] }
       const toolHistory = { tools: [bashTool, inspectTool], updates: [{ messageId: 'dev-1', additions: [dynamicTool] }] }
 
-      // 1) Argon-Google: host prepareCall exposes toolUpdate:'addition-only', preserves deferLoading:true for both baseline & dynamic tools, injects tool_search, filters developer tool-addition
+      // 1) Argon-Google: host prepareCall declares in-history, preserves deferLoading:true for baseline deferred tools, injects tool_search, and keeps the initial dev addition out of system_instruction
       const preparedArgon = await runtimeCtx.llm.prepareCall({ provider: PROVIDER, model: GOOGLE_API_MODEL })
-      assert.equal(preparedArgon.toolUpdate, 'addition-only')
+      assert.equal(preparedArgon.toolUpdate, 'in-history')
+      assert.equal(preparedArgon.systemPromptUpdate, 'in-history')
       const projectedArgon = projectToolUpdates([userMsg, devMsg], [bashTool, inspectTool, dynamicTool], preparedArgon.toolUpdate, toolHistory)
       assert.equal(projectedArgon.tools.find(t => t.name === 'argon_inspect').deferLoading, true)
       assert.equal(projectedArgon.tools.find(t => t.name === 'mcp__late_tool').deferLoading, true)
@@ -641,14 +648,19 @@ test('end-to-end DSH LlmRuntime + projectToolUpdates preserves deferLoading for 
       const argonWire = wire.at(-1).body
       assert.deepEqual(argonWire.tools[0], { type: 'tool_search' })
       assert.equal(argonWire.tools.find(t => t.name === 'argon_inspect').defer_loading, true)
-      assert.equal(argonWire.tools.find(t => t.name === 'mcp__late_tool').defer_loading, true)
+      // The initial user cluster is followed by a developer addition before any model output (P6):
+      // it folds into the turn-1 baseline, so its real (non-deferred) schema ships top-level and no
+      // fake defer_loading is applied. A system_input must never appear before the first user turn.
+      assert.equal(argonWire.tools.find(t => t.name === 'mcp__late_tool').defer_loading, undefined)
       assert.equal(argonWire.system_instruction, 'Host system prompt.')
       assert.equal(argonWire.system_instruction.includes('mcp__late_tool'), false)
+      assert.equal(argonWire.input.some(step => step.type === 'system_input'), false)
 
-      // 2) Carbon-Google & Neon-Google: host prepareCall exposes toolUpdate:'addition-only', preserves deferLoading:true, injects tool_search, filters developer tool-addition
+      // 2) Carbon-Google & Neon-Google: host prepareCall declares in-history, preserves deferLoading:true, injects tool_search, and filters developer tool-addition
       for (const model of [GOOGLE_API_CARBON_MODEL, GOOGLE_API_NEON_MODEL]) {
         const preparedGoogle = await runtimeCtx.llm.prepareCall({ provider: PROVIDER, model })
-        assert.equal(preparedGoogle.toolUpdate, 'addition-only', `${model} must expose toolUpdate`)
+        assert.equal(preparedGoogle.toolUpdate, 'in-history', `${model} must expose toolUpdate`)
+        assert.equal(preparedGoogle.systemPromptUpdate, 'in-history', `${model} must expose systemPromptUpdate`)
         const projectedGoogle = projectToolUpdates([userMsg, devMsg], [bashTool, inspectTool, dynamicTool], preparedGoogle.toolUpdate, toolHistory)
         assert.equal(projectedGoogle.tools.find(t => t.name === 'argon_inspect').deferLoading, true)
         assert.equal(projectedGoogle.tools.find(t => t.name === 'mcp__late_tool').deferLoading, true)
@@ -663,9 +675,10 @@ test('end-to-end DSH LlmRuntime + projectToolUpdates preserves deferLoading for 
         const googleWire = wire.at(-1).body
         assert.deepEqual(googleWire.tools[0], { type: 'tool_search' })
         assert.equal(googleWire.tools.find(t => t.name === 'argon_inspect').defer_loading, true)
-        assert.equal(googleWire.tools.find(t => t.name === 'mcp__late_tool').defer_loading, true)
+        assert.equal(googleWire.tools.find(t => t.name === 'mcp__late_tool').defer_loading, undefined)
         assert.equal(googleWire.system_instruction, 'Host system prompt.')
         assert.equal(googleWire.system_instruction.includes('mcp__late_tool'), false)
+        assert.equal(googleWire.input.some(step => step.type === 'system_input'), false)
       }
 
       // 3) Vertex AI (Carbon/Neon): host prepareCall omits toolUpdate, host strips deferLoading, wire sends normal tools with zero tool_search/defer_loading
@@ -830,7 +843,7 @@ test('P1-5 & P2: full deep-equal roundtrip with processing_*, all 4 multimodal c
   }, { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' })
   assert.equal(mismatchedCompleted.input.some(s => s.type === 'function_call'), false)
 
-  // P2: explicit /v1/interactions custom baseURL disables Tool Retrieval & toolUpdate: 'addition-only' across Argon/Carbon/Neon
+  // P2: explicit /v1/interactions custom baseURL disables Tool Retrieval and both in-history declarations across Argon/Carbon/Neon
   for (const model of [GOOGLE_API_MODEL, GOOGLE_API_CARBON_MODEL, GOOGLE_API_HYDROGEN_MODEL, GOOGLE_API_NEON_MODEL]) {
     assert.equal(supportsInteractionsToolRetrieval({ model, route: 'google-generative-ai', protocol: 'interactions', mode: 'auto', apiVersion: 'v1' }), false)
     assert.equal(supportsInteractionsToolRetrieval({ model, route: 'google-generative-ai', protocol: 'interactions', mode: 'auto', apiVersion: 'v1beta' }), true)

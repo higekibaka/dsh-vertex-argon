@@ -51,13 +51,16 @@ export function officialUpstreamModel(modelId, { createError } = {}) {
   return resolved.upstreamModel
 }
 
-export function supportsInteractionsToolRetrieval({ model, route, protocol, mode = DEFAULT_TOOL_RETRIEVAL_MODE, apiVersion } = {}) {
-  if (mode !== 'explicit' && mode !== 'auto') return false
+export function supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion } = {}) {
   if (protocol !== 'interactions') return false
   if (route !== 'google-generative-ai') return false
   if (typeof apiVersion === 'string' && apiVersion.toLowerCase() === 'v1') return false
   const official = resolveOfficialGemini4Model(model)
   return Boolean(official && TOOL_RETRIEVAL_FAMILIES.has(official.family))
+}
+export function supportsInteractionsToolRetrieval({ model, route, protocol, mode = DEFAULT_TOOL_RETRIEVAL_MODE, apiVersion } = {}) {
+  if (mode !== 'explicit' && mode !== 'auto') return false
+  return supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })
 }
 export function defaultReasoningForModel(modelId) {
   const official = resolveOfficialGemini4Model(modelId)
@@ -255,9 +258,63 @@ function isConsistentNativeReplaySteps(steps, visibleCalls) {
   }
   return true
 }
-function prepareInteractionTools(rawTools, { model, route, retrievalMode, effectiveToolChoice, apiVersion }) {
-  const deferredToolNames = new Set()
-  if (!rawTools?.length) return { tools: undefined, deferredToolNames }
+function hasTrailingFunctionResultInCurrentTurn(inputSteps) {
+  for (let i = inputSteps.length - 1; i >= 0; i--) {
+    const type = inputSteps[i]?.type
+    if (type === 'function_result') return true
+    if (ALLOWED_REPLAY_STEP_TYPES.has(type)) return false
+  }
+  return false
+}
+function extractToolSearchReferencedNames(steps) {
+  const names = new Set()
+  const parsedResultCallIds = new Set()
+  let hasUnparseableSearchStep = false
+  if (!Array.isArray(steps)) return { names, hasUnparseableSearchStep }
+  for (const step of steps) {
+    if (step?.type !== 'tool_search_result') continue
+    if (!Array.isArray(step.result)) {
+      hasUnparseableSearchStep = true
+      continue
+    }
+    let allItemsNamed = true
+    for (const item of step.result) {
+      if (!isPlainObject(item)) {
+        allItemsNamed = false
+        hasUnparseableSearchStep = true
+        continue
+      }
+      const name = typeof item.name === 'string' && item.name.length > 0
+        ? item.name
+        : (typeof item.function?.name === 'string' && item.function.name.length > 0
+            ? item.function.name
+            : (typeof item.tool_name === 'string' && item.tool_name.length > 0 ? item.tool_name : null))
+      if (name) {
+        names.add(name)
+      } else {
+        allItemsNamed = false
+        hasUnparseableSearchStep = true
+      }
+    }
+    if (allItemsNamed && typeof step.call_id === 'string' && step.call_id.length > 0) {
+      parsedResultCallIds.add(step.call_id)
+    }
+  }
+  for (const step of steps) {
+    if (step?.type !== 'tool_search_call') continue
+    const fnNames = step.arguments?.function_names
+    if (Array.isArray(fnNames)) {
+      for (const name of fnNames) {
+        if (typeof name === 'string' && name.length > 0) names.add(name)
+      }
+    } else if (!(typeof step.id === 'string' && parsedResultCallIds.has(step.id))) {
+      hasUnparseableSearchStep = true
+    }
+  }
+  return { names, hasUnparseableSearchStep }
+}
+function validateAndSplitRawTools(rawTools) {
+  if (!rawTools?.length) return { nonSearchTools: [], hasExplicitServerToolSearch: false }
   let toolSearchCount = 0
   let hasExplicitServerToolSearch = false
   const nonSearchTools = []
@@ -286,6 +343,9 @@ function prepareInteractionTools(rawTools, { model, route, retrievalMode, effect
     }
     nonSearchTools.push(tool)
   }
+  return { nonSearchTools, hasExplicitServerToolSearch }
+}
+function resolveToolRetrievalContext({ model, route, retrievalMode, effectiveToolChoice, apiVersion }) {
   const disablesServerRetrieval =
     effectiveToolChoice === 'auto' ||
     effectiveToolChoice === 'none' ||
@@ -304,34 +364,80 @@ function prepareInteractionTools(rawTools, { model, route, retrievalMode, effect
     mode: retrievalMode,
     apiVersion,
   })
-  const totalTools = nonSearchTools.length
-  const serializedNonSearch = nonSearchTools.map(tool => {
-    const explicitDefer = tool.deferLoading !== undefined ? tool.deferLoading : tool.defer_loading
-    const isPinned = typeof tool.name === 'string' && pinnedTools.has(tool.name)
-    const shouldDefer = serverRetrievalEnabled && !isPinned && (
-      retrievalMode === 'auto'
-        ? (explicitDefer === true || (explicitDefer !== false && totalTools >= 2 && !CORE_RESIDENT_TOOL_SET.has(tool.name)))
-        : explicitDefer === true
-    )
-    const rawShort = tool.shortDescription ?? tool.short_description
-    const shortDescription = shouldDefer && typeof rawShort === 'string' && rawShort.trim().length > 0 ? rawShort : undefined
-    if (shouldDefer && typeof tool.name === 'string') deferredToolNames.add(tool.name)
-    return {
+  return { serverRetrievalEnabled, pinnedTools }
+}
+function serializeInteractionFunctionTool(tool, { serverRetrievalEnabled, retrievalMode, totalTools, pinnedTools }) {
+  const explicitDefer = tool.deferLoading !== undefined ? tool.deferLoading : tool.defer_loading
+  const isPinned = typeof tool.name === 'string' && pinnedTools.has(tool.name)
+  const shouldDefer = serverRetrievalEnabled && !isPinned && (
+    retrievalMode === 'auto'
+      ? (explicitDefer === true || (explicitDefer !== false && totalTools >= 2 && !CORE_RESIDENT_TOOL_SET.has(tool.name)))
+      : explicitDefer === true
+  )
+  const rawShort = tool.shortDescription ?? tool.short_description
+  const shortDescription = shouldDefer && typeof rawShort === 'string' && rawShort.trim().length > 0 ? rawShort : undefined
+  return {
+    shouldDefer,
+    serialized: {
       type: 'function',
       name: tool.name,
       description: tool.description,
-      parameters: copy(tool.parameters),
+      parameters: tool.parameters === undefined ? undefined : copy(tool.parameters),
       ...(shouldDefer ? { defer_loading: true } : {}),
       ...(shortDescription !== undefined ? { short_description: shortDescription } : {}),
-    }
+    },
+  }
+}
+function prepareInteractionTools(rawTools, { model, route, retrievalMode, effectiveToolChoice, apiVersion }) {
+  const deferredToolNames = new Set()
+  const { nonSearchTools, hasExplicitServerToolSearch } = validateAndSplitRawTools(rawTools)
+  if (!nonSearchTools.length && !hasExplicitServerToolSearch) return { tools: undefined, deferredToolNames }
+  const { serverRetrievalEnabled, pinnedTools } = resolveToolRetrievalContext({
+    model,
+    route,
+    retrievalMode,
+    effectiveToolChoice,
+    apiVersion,
+  })
+  const totalTools = nonSearchTools.length
+  const serializedNonSearch = nonSearchTools.map(tool => {
+    const { shouldDefer, serialized } = serializeInteractionFunctionTool(tool, {
+      serverRetrievalEnabled,
+      retrievalMode,
+      totalTools,
+      pinnedTools,
+    })
+    if (shouldDefer && typeof tool.name === 'string') deferredToolNames.add(tool.name)
+    return serialized
   })
   if (deferredToolNames.size > 0 || (hasExplicitServerToolSearch && serverRetrievalEnabled)) {
     return { tools: [{ type: 'tool_search' }, ...serializedNonSearch], deferredToolNames }
   }
   return { tools: serializedNonSearch.length ? serializedNonSearch : undefined, deferredToolNames }
 }
-function degradeToolSearchInputSteps(input) {
-  if (!Array.isArray(input) || !input.some(s => s?.type === 'tool_search_call' || s?.type === 'tool_search_result')) return input
+function hasDeferredAddedTools(step) {
+  return (
+    step?.type === 'system_input' &&
+    Array.isArray(step.added_tools) &&
+    step.added_tools.some(tool => tool && typeof tool === 'object' && ('defer_loading' in tool || 'short_description' in tool))
+  )
+}
+function stripDeferFromSystemInputStep(step) {
+  if (!hasDeferredAddedTools(step)) return step
+  return {
+    ...step,
+    added_tools: step.added_tools.map(tool => {
+      if (!tool || typeof tool !== 'object') return tool
+      const { defer_loading: _dl, short_description: _sd, ...clean } = tool
+      return clean
+    }),
+  }
+}
+export function degradeToolSearchInputSteps(input) {
+  if (
+    !Array.isArray(input) ||
+    !input.some(s => s?.type === 'tool_search_call' || s?.type === 'tool_search_result' || hasDeferredAddedTools(s))
+  ) return input
   const degraded = []
   const degradedCalls = new Map()
   let idx = 0
@@ -339,6 +445,11 @@ function degradeToolSearchInputSteps(input) {
     const step = input[idx]
     if (step?.type === 'user_input') {
       degraded.push(step)
+      idx++
+      continue
+    }
+    if (step?.type === 'system_input') {
+      degraded.push(stripDeferFromSystemInputStep(step))
       idx++
       continue
     }
@@ -367,7 +478,12 @@ function degradeToolSearchInputSteps(input) {
       continue
     }
     const turnStart = idx
-    while (idx < input.length && input[idx]?.type !== 'user_input' && input[idx]?.type !== 'function_result') idx++
+    while (
+      idx < input.length &&
+      input[idx]?.type !== 'user_input' &&
+      input[idx]?.type !== 'system_input' &&
+      input[idx]?.type !== 'function_result'
+    ) idx++
     const turnSteps = input.slice(turnStart, idx)
     if (!turnSteps.some(s => s?.type === 'tool_search_call' || s?.type === 'tool_search_result')) {
       degraded.push(...turnSteps)
@@ -506,68 +622,627 @@ export async function buildInteractionRequest(options, settings = {}) {
   const effectiveToolChoice = explicitToolChoice ?? 'validated'
   const rawRetrievalMode = settings.interactionsToolRetrieval ?? settings.toolRetrieval
   const retrievalMode = TOOL_RETRIEVAL_MODES.includes(rawRetrievalMode) ? rawRetrievalMode : DEFAULT_TOOL_RETRIEVAL_MODE
-  const { tools: preparedTools, deferredToolNames } = prepareInteractionTools(options.tools, {
+  const { serverRetrievalEnabled, pinnedTools } = resolveToolRetrievalContext({
     model: options.model || upstreamModel,
     route: settings.route,
     retrievalMode,
     effectiveToolChoice,
     apiVersion: settings.apiVersion,
   })
-  const hasServerToolSearch = Boolean(preparedTools?.some(t => t?.type === 'tool_search' && t?.execution !== 'client'))
-  const input=[], system=options.system?[options.system]:[], toolPlansByIndex=new Map(), claimedToolIndices=new Set()
-  for (const [position, message] of options.messages.entries()) {
-    if (message.role==='system' || message.role==='developer') {
-      const parts=await contentOf(message.content,settings,false,deferredToolNames)
-      if (parts.some(p=>p.type!=='text')) throw new Error('System instructions must be text.')
-      if (parts.length > 0) system.push(parts.map(p=>p.text).join('\n'))
-      continue
-    }
-    if (message.role==='user') {
-      const blocks = Array.isArray(message.content)
-        ? message.content.map(b => b?.type === 'text' && hasPollutedCheckpointText(b.text) ? { ...b, text: scrubPollutedCheckpointText(b.text) } : b)
-        : message.content
-      input.push({type:'user_input',content:await contentOf(blocks,settings)})
-      continue
-    }
-    if (message.role==='assistant') {
-      const replay=message.source?.replayState?.response
-      const polluted=message.content.some(b=>b?.type==='text'&&hasPollutedAssistantText(b.text))
-      const calls=message.content.filter(b=>b.type==='tool-call')
-      const hasReplayToolSearch=Array.isArray(replay?.steps)&&replay.steps.some(s=>s?.type==='tool_search_call'||s?.type==='tool_search_result')
-      const native=!polluted && replay?.api===INTERACTIONS_REPLAY_API && replay.provider===options.provider && replay.model===options.model && replay.route===settings.route && replay.contentHash===contentHash(message.content) && replay.historyHash===historyHash(options.messages.slice(0,position)) && (hasServerToolSearch || !hasReplayToolSearch) && isConsistentNativeReplaySteps(replay.steps, calls)
-      for(const call of calls){
-        const matchIndex = findUnclaimedToolResultIndex(options.messages, position + 1, call.id, claimedToolIndices)
-        if (!native && matchIndex === -1) {
-          throw new Error('An unfinished foreign or edited tool call cannot be replayed through Interactions.')
+  const midConvoEnabled = supportsInteractionsMidConvoUpdate({
+    model: options.model || upstreamModel,
+    route: settings.route,
+    protocol: 'interactions',
+    apiVersion: settings.apiVersion,
+  })
+  const messages = options.messages
+  const input = [], system = options.system ? [options.system] : [], toolPlansByIndex = new Map(), claimedToolIndices = new Set()
+  let preparedTools
+
+  const pushUserInput = async userMsg => {
+    const blocks = Array.isArray(userMsg.content)
+      ? userMsg.content.map(b => b?.type === 'text' && hasPollutedCheckpointText(b.text) ? { ...b, text: scrubPollutedCheckpointText(b.text) } : b)
+      : userMsg.content
+    input.push({ type: 'user_input', content: await contentOf(blocks, settings) })
+  }
+
+  if (!midConvoEnabled) {
+    const { tools: legacyTools, deferredToolNames } = prepareInteractionTools(options.tools, {
+      model: options.model || upstreamModel,
+      route: settings.route,
+      retrievalMode,
+      effectiveToolChoice,
+      apiVersion: settings.apiVersion,
+    })
+    preparedTools = legacyTools
+    const hasServerToolSearch = Boolean(preparedTools?.some(t => t?.type === 'tool_search' && t?.execution !== 'client'))
+    for (const [position, message] of messages.entries()) {
+      if (message.role === 'system' || message.role === 'developer') {
+        const parts = await contentOf(message.content, settings, false, deferredToolNames)
+        if (parts.some(p => p.type !== 'text')) throw new Error('System instructions must be text.')
+        if (parts.length > 0) system.push(parts.map(p => p.text).join('\n'))
+        continue
+      }
+      if (message.role === 'user') {
+        await pushUserInput(message)
+        continue
+      }
+      if (message.role === 'assistant') {
+        const replay = message.source?.replayState?.response
+        const polluted = message.content.some(b => b?.type === 'text' && hasPollutedAssistantText(b.text))
+        const calls = message.content.filter(b => b.type === 'tool-call')
+        const hasReplayToolSearch = Array.isArray(replay?.steps) && replay.steps.some(s => s?.type === 'tool_search_call' || s?.type === 'tool_search_result')
+        const native = !polluted && replay?.api === INTERACTIONS_REPLAY_API && replay.provider === options.provider && replay.model === options.model && replay.route === settings.route && replay.contentHash === contentHash(message.content) && replay.historyHash === historyHash(messages.slice(0, position)) && (hasServerToolSearch || !hasReplayToolSearch) && isConsistentNativeReplaySteps(replay.steps, calls)
+        for (const call of calls) {
+          const matchIndex = findUnclaimedToolResultIndex(messages, position + 1, call.id, claimedToolIndices)
+          if (!native && matchIndex === -1) {
+            throw new Error('An unfinished foreign or edited tool call cannot be replayed through Interactions.')
+          }
+          if (native && matchIndex === -1 && hasFollowingAssistant(messages, position)) {
+            throw new Error('An incomplete Interactions tool turn cannot precede another assistant turn.')
+          }
+          if (matchIndex !== -1) {
+            claimedToolIndices.add(matchIndex)
+            toolPlansByIndex.set(matchIndex, {
+              name: call.name,
+              mode: native ? 'native' : '[Previously executed tool ' + call.name + '; call ' + call.id + ']\n' + JSON.stringify(argsOf(call.arguments)),
+            })
+          }
         }
-        if (native && matchIndex === -1 && hasFollowingAssistant(options.messages, position)) {
-          throw new Error('An incomplete Interactions tool turn cannot precede another assistant turn.')
+        if (native) {
+          input.push(...copy(replay.steps))
+        } else {
+          const content = await contentOf(message.content, settings, true)
+          input.push({ type: 'model_output', content: content.length ? content : [{ type: 'text', text: '[Previous model reasoning omitted.]' }] })
         }
-        if (matchIndex !== -1) {
-          claimedToolIndices.add(matchIndex)
-          toolPlansByIndex.set(matchIndex, {
-            name: call.name,
-            mode: native ? 'native' : '[Previously executed tool '+call.name+'; call '+call.id+']\n'+JSON.stringify(argsOf(call.arguments)),
-          })
+        continue
+      }
+      if (message.role === 'tool') {
+        const content = await contentOf(message.content, settings)
+        const entry = toolPlansByIndex.get(position)
+        if (entry) toolPlansByIndex.delete(position)
+        if (entry?.mode === 'native') input.push({ type: 'function_result', call_id: message.toolCallId, name: entry.name, is_error: Boolean(message.isError), result: content.length ? content : [{ type: 'text', text: '[Tool completed without output.]' }] })
+        else input.push({ type: 'user_input', content: [{ type: 'text', text: (typeof entry?.mode === 'string' ? entry.mode + '\n' : '') + '[Result of previously executed tool call ' + message.toolCallId + (message.isError ? '; error' : '') + ']' }, ...content] })
+        continue
+      }
+      throw new Error('Unsupported Interactions message role.')
+    }
+  } else {
+    const { nonSearchTools: rawFunctionTools, hasExplicitServerToolSearch } = validateAndSplitRawTools(options.tools)
+    const unifiedTotalTools = rawFunctionTools.length
+
+    // Step 1: Locate first user message and initial Turn 1 boundary (P1 / P6)
+    let firstUserIndex = messages.findIndex(m => m?.role === 'user')
+    if (firstUserIndex === -1) firstUserIndex = messages.length
+
+    let initialUserEnd = firstUserIndex
+    while (initialUserEnd < messages.length && messages[initialUserEnd]?.role === 'user') {
+      initialUserEnd++
+    }
+
+    let postInitEnd = initialUserEnd
+    while (
+      postInitEnd < messages.length &&
+      (messages[postInitEnd]?.role === 'system' || messages[postInitEnd]?.role === 'developer')
+    ) {
+      postInitEnd++
+    }
+
+    let turn1PostUserStart = initialUserEnd
+    let turn1PostUserEnd = initialUserEnd
+    let midConvoStartIndex = initialUserEnd
+    if (
+      initialUserEnd < messages.length &&
+      postInitEnd > initialUserEnd &&
+      messages[postInitEnd]?.role !== 'user'
+    ) {
+      turn1PostUserStart = initialUserEnd
+      turn1PostUserEnd = postInitEnd
+      midConvoStartIndex = postInitEnd
+    }
+
+    // Step 2: Two-layer reconstruction of true tool schemas and Turn 1 baselineToolNames
+    const rawToolNameSet = new Set(rawFunctionTools.map(t => t?.name).filter(n => typeof n === 'string'))
+    const devMsgIds = new Set(
+      messages.filter(m => m?.role === 'developer' && typeof m.id === 'string').map(m => m.id),
+    )
+    const historyBaselineNames = isPlainObject(options.toolHistory) && Array.isArray(options.toolHistory.tools)
+      ? new Set(options.toolHistory.tools.map(t => t?.name).filter(n => typeof n === 'string'))
+      : null
+    const allHistoryToolsInRaw = Boolean(
+      historyBaselineNames &&
+      options.toolHistory.tools.every(t => typeof t?.name === 'string' && rawToolNameSet.has(t.name)),
+    )
+    const hasCompleteToolHistory = Boolean(
+      historyBaselineNames &&
+      Array.isArray(options.toolHistory.updates) &&
+      options.toolHistory.tools.every(t => typeof t?.name === 'string') &&
+      (
+        options.toolHistory.updates.length === 0
+          ? (allHistoryToolsInRaw && options.toolHistory.tools.length === rawFunctionTools.length)
+          : options.toolHistory.updates.every(u => {
+              if (!isPlainObject(u) || typeof u.messageId !== 'string') return false
+              if (devMsgIds.has(u.messageId)) return true
+              const additions = Array.isArray(u.additions) ? u.additions : []
+              return allHistoryToolsInRaw && additions.length === 0
+            })
+      ),
+    )
+
+    const baselineSchemaByName = new Map()
+    const latestSchemaByName = new Map()
+    for (const t of rawFunctionTools) {
+      if (typeof t?.name === 'string') {
+        baselineSchemaByName.set(t.name, t)
+        latestSchemaByName.set(t.name, t)
+      }
+    }
+    const updatesByMessageId = new Map()
+    if (hasCompleteToolHistory) {
+      for (const t of options.toolHistory.tools) {
+        if (typeof t?.name === 'string') {
+          baselineSchemaByName.set(t.name, t)
+          latestSchemaByName.set(t.name, t)
         }
       }
-      if(native){
-        input.push(...copy(replay.steps))
-      }else{
-        const content=await contentOf(message.content,settings,true)
-        input.push({type:'model_output',content:content.length?content:[{type:'text',text:'[Previous model reasoning omitted.]'}]})
+      for (const u of options.toolHistory.updates) {
+        const additions = Array.isArray(u.additions) ? u.additions : []
+        updatesByMessageId.set(u.messageId, additions)
+        for (const t of additions) {
+          if (typeof t?.name === 'string') latestSchemaByName.set(t.name, t)
+        }
       }
-      continue
     }
-    if(message.role==='tool'){
-      const content=await contentOf(message.content,settings)
-      const entry=toolPlansByIndex.get(position)
-      if(entry) toolPlansByIndex.delete(position)
-      if(entry?.mode==='native')input.push({type:'function_result',call_id:message.toolCallId,name:entry.name,is_error:Boolean(message.isError),result:content.length?content:[{type:'text',text:'[Tool completed without output.]'}]})
-      else input.push({type:'user_input',content:[{type:'text',text:(typeof entry?.mode==='string'?entry.mode+'\n':'')+'[Result of previously executed tool call '+message.toolCallId+(message.isError?'; error':'')+']'},...content]})
-      continue
+
+    const turn1Added = new Set()
+    const turn1Removed = new Set()
+    const collectTurn1Range = (start, end) => {
+      for (let idx = start; idx < end; idx++) {
+        const m = messages[idx]
+        if (m?.role !== 'developer') continue
+        for (const block of m.content ?? []) {
+          if (block?.type === 'tool-addition' && typeof block.toolName === 'string') {
+            turn1Added.add(block.toolName)
+            turn1Removed.delete(block.toolName)
+          } else if (block?.type === 'tool-removal' && typeof block.toolName === 'string') {
+            turn1Removed.add(block.toolName)
+            turn1Added.delete(block.toolName)
+          }
+        }
+      }
     }
-    throw new Error('Unsupported Interactions message role.')
+    collectTurn1Range(0, firstUserIndex)
+    collectTurn1Range(turn1PostUserStart, turn1PostUserEnd)
+
+    const firstMidAction = new Map()
+    for (let idx = midConvoStartIndex; idx < messages.length; idx++) {
+      const m = messages[idx]
+      if (m?.role !== 'developer') continue
+      for (const block of m.content ?? []) {
+        if ((block?.type === 'tool-addition' || block?.type === 'tool-removal') && typeof block.toolName === 'string' && !firstMidAction.has(block.toolName)) {
+          firstMidAction.set(block.toolName, block.type === 'tool-addition' ? 'addition' : 'removal')
+        }
+      }
+    }
+
+    let baselineToolNames
+    if (hasCompleteToolHistory) {
+      baselineToolNames = new Set(options.toolHistory.tools.map(t => t.name))
+      for (const name of turn1Added) {
+        if (latestSchemaByName.has(name)) {
+          baselineToolNames.add(name)
+          baselineSchemaByName.set(name, latestSchemaByName.get(name))
+        }
+      }
+      for (const name of turn1Removed) {
+        baselineToolNames.delete(name)
+      }
+    } else {
+      const isDefBase = t => !turn1Removed.has(t.name) && (
+        turn1Added.has(t.name) ||
+        firstMidAction.get(t.name) === undefined ||
+        firstMidAction.get(t.name) === 'removal' ||
+        t.name === 'argon_inspect'
+      )
+      let lastDefBaseIdx = -1
+      for (let i = 0; i < rawFunctionTools.length; i++) {
+        if (isDefBase(rawFunctionTools[i])) lastDefBaseIdx = i
+      }
+      baselineToolNames = new Set()
+      for (let i = 0; i < rawFunctionTools.length; i++) {
+        const t = rawFunctionTools[i]
+        if (!turn1Removed.has(t.name) && (isDefBase(t) || i < lastDefBaseIdx)) {
+          baselineToolNames.add(t.name)
+        }
+      }
+    }
+
+    // P1-4: tool_choice applies only to initial top-level tools; promote any pinned tools
+    // (that are declared and not removed in Turn 1) into baseline before state-machine traversal.
+    for (const pinnedName of pinnedTools) {
+      if (!baselineToolNames.has(pinnedName) && !turn1Removed.has(pinnedName) && latestSchemaByName.has(pinnedName)) {
+        baselineToolNames.add(pinnedName)
+        baselineSchemaByName.set(pinnedName, latestSchemaByName.get(pinnedName))
+      }
+    }
+
+    const preBaselineList = []
+    const preSeen = new Set()
+    for (const rawTool of rawFunctionTools) {
+      if (typeof rawTool?.name === 'string' && baselineToolNames.has(rawTool.name) && !preSeen.has(rawTool.name)) {
+        preSeen.add(rawTool.name)
+        preBaselineList.push(baselineSchemaByName.get(rawTool.name) ?? rawTool)
+      }
+    }
+    for (const name of baselineToolNames) {
+      if (!preSeen.has(name) && baselineSchemaByName.has(name)) {
+        preSeen.add(name)
+        preBaselineList.push(baselineSchemaByName.get(name))
+      }
+    }
+    const preComputedDeferredNames = new Set()
+    for (const schema of preBaselineList) {
+      const { shouldDefer } = serializeInteractionFunctionTool(schema, {
+        serverRetrievalEnabled,
+        retrievalMode,
+        totalTools: unifiedTotalTools,
+        pinnedTools,
+      })
+      if (shouldDefer && typeof schema.name === 'string') preComputedDeferredNames.add(schema.name)
+    }
+
+    // Step 3: Initialize chronological schema map, P6 texts, and incremental tool state machine
+    const currentSchemaByName = new Map(latestSchemaByName)
+    if (hasCompleteToolHistory) {
+      for (const t of options.toolHistory.tools) {
+        if (typeof t?.name === 'string') currentSchemaByName.set(t.name, t)
+      }
+      for (let idx = 0; idx < firstUserIndex; idx++) {
+        const m = messages[idx]
+        if (m?.role === 'developer' && typeof m.id === 'string' && updatesByMessageId.has(m.id)) {
+          for (const t of updatesByMessageId.get(m.id)) {
+            if (typeof t?.name === 'string') currentSchemaByName.set(t.name, t)
+          }
+        }
+      }
+      for (let idx = turn1PostUserStart; idx < turn1PostUserEnd; idx++) {
+        const m = messages[idx]
+        if (m?.role === 'developer' && typeof m.id === 'string' && updatesByMessageId.has(m.id)) {
+          for (const t of updatesByMessageId.get(m.id)) {
+            if (typeof t?.name === 'string') currentSchemaByName.set(t.name, t)
+          }
+        }
+      }
+    }
+
+    const turn1PostUserTexts = []
+    for (let idx = turn1PostUserStart; idx < turn1PostUserEnd; idx++) {
+      const m = messages[idx]
+      const msgTexts = []
+      for (const block of m?.content ?? []) {
+        if (block?.type === 'text') {
+          if (typeof block.text === 'string' && block.text.length > 0) msgTexts.push(block.text)
+        } else if (block?.type === 'tool-addition' || block?.type === 'tool-removal' || block?.type === 'reasoning' || block?.type === 'tool-call') {
+          continue
+        } else {
+          throw new Error('System instructions must be text.')
+        }
+      }
+      if (msgTexts.length > 0) turn1PostUserTexts.push(msgTexts.join('\n'))
+    }
+
+    const activeToolNames = new Set(baselineToolNames)
+    const everEmittedInAddedTools = new Set()
+    const priorNativeToolSearchNames = new Set()
+    let sawUnparseablePriorToolSearch = false
+    let anyAddedToolDeferred = false
+    let hasNativeReplayToolSearch = false
+
+    const createEmptyPending = () => ({
+      texts: [],
+      activeBeforeWindow: new Set(activeToolNames),
+      hadEffectiveRemoval: new Set(),
+      hasActivity: false,
+    })
+    let pending = createEmptyPending()
+
+    const promoteBufferedToolToBaseline = toolName => {
+      if (
+        typeof toolName === 'string' &&
+        pending.hasActivity &&
+        activeToolNames.has(toolName) &&
+        !pending.activeBeforeWindow.has(toolName) &&
+        !baselineToolNames.has(toolName) &&
+        !everEmittedInAddedTools.has(toolName)
+      ) {
+        baselineToolNames.add(toolName)
+        const promotedSchema = currentSchemaByName.get(toolName) ?? latestSchemaByName.get(toolName)
+        if (promotedSchema) baselineSchemaByName.set(toolName, promotedSchema)
+        pending.activeBeforeWindow.add(toolName)
+      }
+    }
+
+    const consumeSysOrDevIntoPending = msg => {
+      pending.hasActivity = true
+      if (msg?.role === 'developer' && typeof msg.id === 'string' && updatesByMessageId.has(msg.id)) {
+        for (const t of updatesByMessageId.get(msg.id)) {
+          if (typeof t?.name === 'string') currentSchemaByName.set(t.name, t)
+        }
+      }
+      const msgTexts = []
+      for (const block of msg?.content ?? []) {
+        if (block?.type === 'text') {
+          if (typeof block.text === 'string' && block.text.length > 0) msgTexts.push(block.text)
+        } else if (block?.type === 'tool-addition') {
+          if (typeof block.toolName === 'string' && !activeToolNames.has(block.toolName) && (currentSchemaByName.has(block.toolName) || latestSchemaByName.has(block.toolName))) {
+            activeToolNames.add(block.toolName)
+          }
+        } else if (block?.type === 'tool-removal') {
+          if (typeof block.toolName === 'string' && activeToolNames.has(block.toolName)) {
+            activeToolNames.delete(block.toolName)
+            if (pending.activeBeforeWindow.has(block.toolName)) {
+              pending.hadEffectiveRemoval.add(block.toolName)
+            }
+          }
+        } else {
+          throw new Error('System instructions must be text.')
+        }
+      }
+      if (msgTexts.length > 0) pending.texts.push(msgTexts.join('\n'))
+    }
+
+    const flushPendingAsSystemInput = () => {
+      if (!pending.hasActivity) return
+      const applyCrossMessageUnparseableFallback = !hasCompleteToolHistory && sawUnparseablePriorToolSearch
+      if (priorNativeToolSearchNames.size > 0 || applyCrossMessageUnparseableFallback) {
+        for (const name of activeToolNames) {
+          if (applyCrossMessageUnparseableFallback || priorNativeToolSearchNames.has(name)) {
+            promoteBufferedToolToBaseline(name)
+          }
+        }
+      }
+      const removedNames = [...pending.activeBeforeWindow].filter(
+        name => !activeToolNames.has(name) || pending.hadEffectiveRemoval.has(name),
+      )
+      const addedNames = [...activeToolNames].filter(
+        name => !pending.activeBeforeWindow.has(name) || pending.hadEffectiveRemoval.has(name),
+      )
+      const removedTools = removedNames.map(name => ({ type: 'function', name }))
+      const addedTools = addedNames.map(name => {
+        const schema = currentSchemaByName.get(name) ?? latestSchemaByName.get(name)
+        const { shouldDefer, serialized } = serializeInteractionFunctionTool(schema, {
+          serverRetrievalEnabled,
+          retrievalMode,
+          totalTools: unifiedTotalTools,
+          pinnedTools,
+        })
+        if (shouldDefer) anyAddedToolDeferred = true
+        everEmittedInAddedTools.add(name)
+        return serialized
+      })
+      const mergedText = pending.texts.join('\n\n')
+      if (mergedText.length > 0 || removedTools.length > 0 || addedTools.length > 0) {
+        const step = { type: 'system_input' }
+        if (mergedText.length > 0) step.content = [{ type: 'text', text: mergedText }]
+        if (addedTools.length > 0) step.added_tools = addedTools
+        if (removedTools.length > 0) step.removed_tools = removedTools
+        input.push(step)
+      }
+      pending = createEmptyPending()
+    }
+
+    // Step 4: Main loop preserving original message indices for historyHash & toolPlansByIndex
+    const consumedIndices = new Set()
+    for (let idx = turn1PostUserStart; idx < turn1PostUserEnd; idx++) consumedIndices.add(idx)
+
+    let appendedTurn1PostUserTexts = false
+    const appendTurn1PostUserTextsOnce = () => {
+      if (!appendedTurn1PostUserTexts && turn1PostUserTexts.length > 0) {
+        appendedTurn1PostUserTexts = true
+        system.push(...turn1PostUserTexts)
+      }
+    }
+
+    const canReplayToolSearch = serverRetrievalEnabled && (rawFunctionTools.length > 0 || hasExplicitServerToolSearch || latestSchemaByName.size > 0)
+
+    for (let position = 0; position < messages.length; position++) {
+      if (consumedIndices.has(position)) continue
+      const message = messages[position]
+
+      if (position < firstUserIndex) {
+        if (message.role === 'system' || message.role === 'developer') {
+          const parts = await contentOf(message.content, settings, false, preComputedDeferredNames)
+          if (parts.some(p => p.type !== 'text')) throw new Error('System instructions must be text.')
+          if (parts.length > 0) system.push(parts.map(p => p.text).join('\n'))
+          continue
+        }
+      }
+
+      appendTurn1PostUserTextsOnce()
+
+      if (message.role === 'system' || message.role === 'developer') {
+        consumeSysOrDevIntoPending(message)
+        continue
+      }
+
+      if (message.role === 'user') {
+        if (position < initialUserEnd) {
+          await pushUserInput(message)
+          continue
+        }
+        let uEnd = position
+        while (uEnd < messages.length && messages[uEnd]?.role === 'user') uEnd++
+        let postEnd = uEnd
+        while (
+          postEnd < messages.length &&
+          (messages[postEnd]?.role === 'system' || messages[postEnd]?.role === 'developer')
+        ) {
+          postEnd++
+        }
+        if (postEnd > uEnd && messages[postEnd]?.role !== 'user') {
+          for (let k = uEnd; k < postEnd; k++) {
+            consumeSysOrDevIntoPending(messages[k])
+            consumedIndices.add(k)
+          }
+        }
+        if (pending.hasActivity && !hasTrailingFunctionResultInCurrentTurn(input)) {
+          flushPendingAsSystemInput()
+        }
+        for (let uIdx = position; uIdx < uEnd; uIdx++) {
+          if (uIdx > position) consumedIndices.add(uIdx)
+          await pushUserInput(messages[uIdx])
+        }
+        continue
+      }
+
+      if (message.role === 'assistant') {
+        const replay = message.source?.replayState?.response
+        const polluted = message.content.some(b => b?.type === 'text' && hasPollutedAssistantText(b.text))
+        const calls = message.content.filter(b => b.type === 'tool-call')
+        const hasReplayToolSearch = Array.isArray(replay?.steps) && replay.steps.some(s => s?.type === 'tool_search_call' || s?.type === 'tool_search_result')
+        const native = !polluted && replay?.api === INTERACTIONS_REPLAY_API && replay.provider === options.provider && replay.model === options.model && replay.route === settings.route && replay.contentHash === contentHash(message.content) && replay.historyHash === historyHash(messages.slice(0, position)) && (canReplayToolSearch || !hasReplayToolSearch) && isConsistentNativeReplaySteps(replay.steps, calls)
+        if (native && hasReplayToolSearch) {
+          hasNativeReplayToolSearch = true
+          const { names: searchedNames, hasUnparseableSearchStep } = extractToolSearchReferencedNames(replay.steps)
+          for (const name of searchedNames) priorNativeToolSearchNames.add(name)
+          if (hasUnparseableSearchStep) sawUnparseablePriorToolSearch = true
+          if (pending.hasActivity) {
+            for (const name of searchedNames) promoteBufferedToolToBaseline(name)
+            if (hasUnparseableSearchStep) {
+              for (const name of activeToolNames) promoteBufferedToolToBaseline(name)
+            }
+          }
+        }
+        if (pending.hasActivity) {
+          for (const call of calls) promoteBufferedToolToBaseline(call.name)
+        }
+        for (const call of calls) {
+          const matchIndex = findUnclaimedToolResultIndex(messages, position + 1, call.id, claimedToolIndices)
+          if (!native && matchIndex === -1) {
+            throw new Error('An unfinished foreign or edited tool call cannot be replayed through Interactions.')
+          }
+          if (native && matchIndex === -1 && hasFollowingAssistant(messages, position)) {
+            throw new Error('An incomplete Interactions tool turn cannot precede another assistant turn.')
+          }
+          if (matchIndex !== -1) {
+            claimedToolIndices.add(matchIndex)
+            toolPlansByIndex.set(matchIndex, {
+              name: call.name,
+              mode: native ? 'native' : '[Previously executed tool ' + call.name + '; call ' + call.id + ']\n' + JSON.stringify(argsOf(call.arguments)),
+            })
+          }
+        }
+        if (native) {
+          input.push(...copy(replay.steps))
+        } else {
+          const content = await contentOf(message.content, settings, true)
+          input.push({ type: 'model_output', content: content.length ? content : [{ type: 'text', text: '[Previous model reasoning omitted.]' }] })
+        }
+        continue
+      }
+
+      if (message.role === 'tool') {
+        const content = await contentOf(message.content, settings)
+        const entry = toolPlansByIndex.get(position)
+        if (entry) toolPlansByIndex.delete(position)
+        if (entry?.mode === 'native') input.push({ type: 'function_result', call_id: message.toolCallId, name: entry.name, is_error: Boolean(message.isError), result: content.length ? content : [{ type: 'text', text: '[Tool completed without output.]' }] })
+        else input.push({ type: 'user_input', content: [{ type: 'text', text: (typeof entry?.mode === 'string' ? entry.mode + '\n' : '') + '[Result of previously executed tool call ' + message.toolCallId + (message.isError ? '; error' : '') + ']' }, ...content] })
+        continue
+      }
+
+      throw new Error('Unsupported Interactions message role.')
+    }
+
+    appendTurn1PostUserTextsOnce()
+
+    // Step 5: Absolute-tail P5 HTTP 400 fallback (never emit dangling system_input at tail)
+    if (pending.hasActivity) {
+      const tailRemoved = [...pending.activeBeforeWindow].filter(
+        name => !activeToolNames.has(name) || pending.hadEffectiveRemoval.has(name),
+      )
+      const tailAdded = [...activeToolNames].filter(
+        name => !pending.activeBeforeWindow.has(name) || pending.hadEffectiveRemoval.has(name),
+      )
+      const reminderLines = [...pending.texts]
+      for (const name of tailAdded) {
+        if (!baselineToolNames.has(name) && !everEmittedInAddedTools.has(name)) {
+          baselineToolNames.add(name)
+          const promotedSchema = currentSchemaByName.get(name) ?? latestSchemaByName.get(name)
+          if (promotedSchema) baselineSchemaByName.set(name, promotedSchema)
+        } else {
+          reminderLines.push('[Tool availability update: ' + name + ' will become available on the next user turn]')
+        }
+      }
+      for (const name of tailRemoved) {
+        reminderLines.push('[Tool availability update: tool-removal ' + name + ']')
+      }
+      if (reminderLines.length > 0) {
+        const escaped = reminderLines.join('\n\n').replaceAll('</system-reminder>', '<\\/system-reminder>')
+        input.push({
+          type: 'user_input',
+          content: [{ type: 'text', text: '<system-reminder>\n' + escaped + '\n</system-reminder>' }],
+        })
+      }
+    }
+
+    // Step 6: Assemble top-level request.tools preserving declaration order (Red Line 3)
+    const seenBaseline = new Set()
+    const baselineList = []
+    for (const rawTool of rawFunctionTools) {
+      if (typeof rawTool?.name === 'string' && baselineToolNames.has(rawTool.name) && !seenBaseline.has(rawTool.name)) {
+        seenBaseline.add(rawTool.name)
+        baselineList.push(baselineSchemaByName.get(rawTool.name) ?? rawTool)
+      }
+    }
+    for (const name of baselineToolNames) {
+      if (!seenBaseline.has(name) && baselineSchemaByName.has(name)) {
+        seenBaseline.add(name)
+        baselineList.push(baselineSchemaByName.get(name))
+      }
+    }
+    const serializedBaseline = []
+    let baselineDeferredCount = 0
+    for (const schema of baselineList) {
+      const { shouldDefer, serialized } = serializeInteractionFunctionTool(schema, {
+        serverRetrievalEnabled,
+        retrievalMode,
+        totalTools: unifiedTotalTools,
+        pinnedTools,
+      })
+      if (shouldDefer) baselineDeferredCount++
+      serializedBaseline.push(serialized)
+    }
+    const needServerToolSearch = serverRetrievalEnabled && (
+      baselineDeferredCount > 0 || anyAddedToolDeferred || hasExplicitServerToolSearch || hasNativeReplayToolSearch
+    )
+    preparedTools = needServerToolSearch
+      ? [{ type: 'tool_search' }, ...serializedBaseline]
+      : (serializedBaseline.length > 0 ? serializedBaseline : undefined)
+
+    const explicitRequiresTopLevelTools =
+      explicitToolChoice === 'any' ||
+      (
+        isPlainObject(explicitToolChoice) &&
+        Object.hasOwn(explicitToolChoice, 'allowed_tools') &&
+        (
+          Array.isArray(explicitToolChoice.allowed_tools) ||
+          (isPlainObject(explicitToolChoice.allowed_tools) && (
+            explicitToolChoice.allowed_tools.mode === undefined ||
+            explicitToolChoice.allowed_tools.mode === 'any'
+          ))
+        )
+      )
+    const topLevelFunctionNames = new Set(serializedBaseline.map(t => t.name))
+    if (explicitRequiresTopLevelTools && topLevelFunctionNames.size === 0) {
+      throw new Error('Explicit Interactions toolChoice ("any" or allowed_tools) requires top-level function tools.')
+    }
+    if (explicitRequiresTopLevelTools || topLevelFunctionNames.size > 0) {
+      for (const pinnedName of pinnedTools) {
+        if (!topLevelFunctionNames.has(pinnedName)) {
+          throw new Error(`Explicit Interactions toolChoice references tool "${pinnedName}" which is not declared in top-level tools.`)
+        }
+      }
+    }
   }
   if (typeof settings.resolveToolSlices === 'function') {
     const parseSliceResult = resultBlocks => {
@@ -656,6 +1331,12 @@ export function generateContentHistory(options, defaultModel = options?.model) {
   let changed=false
   const messages=options.messages.map((message, position)=>{
     if(message.role!=='assistant'){
+      if(message.role==='developer'&&Array.isArray(message.content)&&message.content.some(b=>b?.type==='tool-addition'||b?.type==='tool-removal')){
+        changed=true
+        const remaining=message.content.filter(b=>b?.type!=='tool-addition'&&b?.type!=='tool-removal')
+        if(!remaining.some(b=>b?.type!=='text'||(typeof b.text==='string'&&b.text.length>0)))return null
+        return {...message,content:remaining}
+      }
       if(message.role==='tool'&&foreignHeadersByIndex.has(position)){
         changed=true
         const header=foreignHeadersByIndex.get(position)
@@ -735,6 +1416,6 @@ export function generateContentHistory(options, defaultModel = options?.model) {
     const source=message.source?(({replayState,...rest})=>rest)(message.source):undefined
     return {...message,...(source===undefined?{}:{source}),content:content.length?content:[{type:'text',text:'[Previous model reasoning omitted when switching protocols.]'}]}
   })
-  return changed?{...options,messages}:options
+  return changed?{...options,messages:messages.filter(m=>m!==null)}:options
 }
 
