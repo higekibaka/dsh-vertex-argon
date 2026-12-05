@@ -148,6 +148,49 @@ function mapLegacyArgonAlias(provider, model) {
   return resolved.isGoogleApi ? GOOGLE_API_CARBON_MODEL : CARBON_MODEL
 }
 
+/**
+ * Reconcile `reasoning` against a step selection the host has already fixed.
+ *
+ * The agent loop derives every step's request from the session log, then pins
+ * `provider`/`model`/`reasoningEffort` to the recorded selection and rejects any
+ * `agent/request` listener that returns a different pair ("use agent.model.select()
+ * before step preparation"). `requestProposal()` only strips the fields listed in
+ * `adapterDefaults` — it drops an adapter-derived `reasoningEffort` but never
+ * `reasoning`, so a `reasoning` this plugin wrote survives into every later step.
+ * Leaving it there desynchronizes the two fields the moment the user picks another
+ * level: the stale `reasoning` contradicts the fresh `reasoningEffort`, which
+ * `resolveGemini4ReasoningLevel` reports as an explicit conflict.
+ *
+ * So this hook may not echo a level back into `reasoningEffort`. It only makes
+ * `reasoning` agree with whatever the host pinned, and clears it when the host
+ * pinned nothing so the adapter default applies. Both cases keep `reasoningEffort`
+ * byte-identical to the selection, which is what the loop re-checks.
+ * @param options - config proposed by the loop for this step.
+ * @param modelId - exact model id the step dispatches to.
+ * @returns Options whose `reasoningEffort` is untouched and whose `reasoning` agrees with it.
+ */
+export function reconcileGemini4ReasoningSelection(options, modelId = options?.model) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return options
+  const hasReasoning = options.reasoning !== undefined
+  if (options.reasoningEffort === undefined) {
+    // The selection pinned no level, so the adapter default must reach the wire.
+    if (!hasReasoning) return options
+    const { reasoning: _stale, ...rest } = options
+    return rest
+  }
+  const result = resolveGemini4ReasoningLevel(options, modelId)
+  // 'max' is not a selectable effort (the model advertises low/medium/high[/xhigh]),
+  // so conformance keeps narrowing it here; a real selection is never 'max'.
+  const narrowed = typeof options.reasoningEffort === 'string' && options.reasoningEffort.toLowerCase() === 'max'
+  if (narrowed) return result.ok ? { ...options, reasoning: result.level, reasoningEffort: result.level } : options
+  // Otherwise the step selection owns `reasoningEffort`: only make `reasoning` agree
+  // with it, and never echo a level back into the pinned field.
+  const pinned = resolveGemini4ReasoningLevel({ reasoningEffort: options.reasoningEffort }, modelId)
+  if (!pinned.ok) return options
+  if (options.reasoning === pinned.level) return options
+  return { ...options, reasoning: pinned.level }
+}
+
 function pinPreparedOptions(options, expectedProvider, expectedModel, canonicalTargetModel = expectedModel) {
   assertPlainRequestOptions(options)
   if (expectedProvider !== undefined && options.provider !== undefined && options.provider !== expectedProvider) {
