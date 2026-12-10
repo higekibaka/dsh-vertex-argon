@@ -1,9 +1,9 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.0）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.1）
 
-- **用户工程版本**：`2.6.0`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.6.1`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.6.0` 完成 Gemini 4 隐式缓存全栈加固与 `gemini-4-argon` 全面弃用——全系 Gemini 4 模型 GenerateContent 出站无条件剥离显式 `cachedContent` / `cached_content`；Interactions 水位统计接入官方 `usage.initial_input_tokens`；双协议出站工具声明确定性 JSON Schema 键序规范化（`canonicalizeJsonKeys`）；Inspector Debug 纯前端展示缓存命中率（含 12 列 hop 轨迹）；活跃目录精简为 6 模型（Carbon / Hydrogen / Neon × Vertex AI / Gemini API），旧 `gemini-4-argon` 调用平滑自动路由至 `gemini-4-carbon` 并保持 GenerateContent 升级后回合签名与工具连续性。
-- **验证状态**：2026-12-06 完成 `v2.6.0` 离线全量回归（挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH`：**42 个测试文件，825 项测试，825 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`）、跨模型家族（Claude Opus 5.5 High）两轮独立只读复核，以及本地打包安装至桌面 Profile 后的真机端到端实时验收（全绿）。
+- **本轮范围**：`v2.6.1` 修复两项 Interactions 稳定性与可观测性问题：（a）工具循环中途 `system` / `developer` 更新的 `<system-reminder>` 按时间原位锚定，避免跨步拖移至尾部反复击穿 Gemini 4 隐式前缀缓存；（b）`transportError()` 通过白名单 `fetchErrorCodes()` 递归解包 Node.js `fetch()` 深层 `cause` / `AggregateError.errors` 网络错误码（如 `ECONNRESET`、`ECONNREFUSED`），透出至 `error.code` 与默认报错文案，避免笼统回落为 `ARGON_INTERACTIONS`。
+- **验证状态**：2026-12-10 完成 `v2.6.1` 离线全量回归（挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH`：**42 个测试文件，829 项测试，829 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`）。
 
 ## 1. 生产文件边界
 
@@ -111,6 +111,9 @@
     - **Scene 2a（Carbon GenerateContent 无条件剥离显式缓存 + Schema 规范键序）**：向 `gemini-4-carbon-google` 注入顶层/`config`/`extraBody` 伪 `cachedContent`/`cached_content` 与乱序工具参数 `{ z_code, a_code }`，实测出站全部剥离、`parametersJsonSchema.properties` 规范为 `['a_code', 'z_code']`（`required` 数组顺序保持 `['z_code', 'a_code']`），真实上游返回 HTTP `200`（`OK_CARBON`）。
     - **Scene 2b（旧 `gemini-4-argon-google` 自动路由 Carbon 两轮工具循环保真）**：Turn 1 自动路由至 `gemini-4-carbon` 并触发 `lookup_badge({"badge_id":"B-42"})`；Turn 2 模拟真实 DSH 宿主 `BlockAssembler` 与 `source.model = 'gemini-4-argon-google'` + `replayState.response.model = 'gemini-4-carbon-google'` 续传工具回执，真实上游 HTTP `200`，出站 `contents` 100% 保留原生 `functionCall` 与 `thoughtSignature`（零文本降级），模型准确回复 `VERIFIED_GOLD`。
     - **Scene 3 & 4（Interactions `v1beta` 乱序工具 Schema 隐式缓存命中 + `initial_input_tokens` 实证 + UI 命中率计算）**：对 `gemini-4-hydrogen-google`（`store: false`）交替传入乱序工具参数键，实测出站 `tools` JSON 100% 字节一致；真实 SSE `interaction.completed` 返回 `initial_input_tokens: 9144`、`total_input_tokens: 9144`、`total_cached_tokens: 7095`（精确符合 Gemini 4 的 2,050-token 尾部重算窗口，`9144 - 7095 = 2049`），适配器诊断准确落账 `reportedCacheTokens: 7095 / reportedInputTokens: 9144`，对应 `client.js` 命中率展示 `77.6%`。
+- **2026-12-10 `v2.6.1` 发版补记（中途 `<system-reminder>` 原位锚定防缓存失效 & Interactions 嵌套网络错误码透出）**：
+  - **变更范围**：（a）[interactions-input.js](<../../interactions-input.js>) 抽离 `flushPendingAsFallbackReminder()` 并在工具循环中紧贴后续 `assistant` 前与绝对尾部按时间原位锚定 `<system-reminder>`，消除每步拖移至尾部导致的连续前缀缓存击穿，同时维护真实服务端工具基线状态与去重公告，严守三条 HTTP 400 红线；（b）[interaction-transport.js](<../../interaction-transport.js>) 在 `transportError()` 中复用白名单 `fetchErrorCodes(error)` 递归提取 Node.js `fetch()` 深层 `cause` / `AggregateError.errors` 网络错误码并透出到 `wrapped.code` 与默认报错文案（如 `Google Interactions fetch failed (ECONNRESET).`），杜绝笼统回退为 `ARGON_INTERACTIONS` 且绝不回显原始上游消息或非白名单码；（c）同步 [AGENTS.md](<../../AGENTS.md>)、[README.md](<../../README.md>)、[CHANGELOG.md](<../../CHANGELOG.md>)、[package.json](<../../package.json>)（`2.6.1`）与实现文档。详细条目见 [CHANGELOG.md](<../../CHANGELOG.md>) 的 `[2.6.1] - 2026-12-10` 节。
+  - **离线全量回归（2026-12-10，Asia/Shanghai，离线零外网，挂载本机既有 React `19.2.0` `NODE_PATH`，`--test-isolation=none`）**：**42 个测试文件，829 项测试，829 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`。
 - **发布清单预检（上一轮，当时未生成发布包）**：`npm pack --dry-run --json --ignore-scripts --cache .tmp/npm-cache` 退出码 0，清单 32 个文件；不包含退休模块、测试、工程缓存或宣传视频。仅预检，未生成发布包、安装或发布。
 - **差异检查**：`git diff --check` 退出码 0；保留用户原有版本/兼容范围改动及未跟踪的宣传视频内容。
 - **工具定义开销**：同一真实宿主首轮组装测试的固定估算由 542 降至 503 tokens（减少 39）；这不是 Google CountTokens 测量。

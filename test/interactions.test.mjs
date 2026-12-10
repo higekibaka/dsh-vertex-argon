@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {streamInteractions,buildInteractionRequest} from '../interactions.js'
+import {createInteractionsTransport} from '../interaction-transport.js'
 const event=(type,fields={})=>({event_type:type,...fields})
 const created=event('interaction.created',{interaction:{id:'remote-1',status:'in_progress'}})
 const start=(index,type,extra={})=>event('step.start',{index,step:{type,...extra}})
@@ -1459,5 +1460,22 @@ test('usageOf honors initial_input_tokens and buildInteractionRequest canonicali
     { route: 'google-vertex' },
   )
   assert.equal(omittedReq.model, 'gemini-4-carbon')
+})
+
+test('streamInteractions surfaces nested undici fetch ECONNRESET code/message instead of generic ARGON_INTERACTIONS', async () => {
+  let posts = 0
+  const transport = createInteractionsTransport({
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/interactions',
+    getHeaders: () => ({ 'x-goog-api-key': 'fixture-only' }),
+    fetchImpl: async () => {
+      posts++
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })
+    },
+  })
+  const res = await run([], { settings: { store: false, background: false, transport } })
+  assert.equal(posts, 1)
+  assert.equal(res.finish.reason.kind, 'error')
+  assert.equal(res.finish.reason.failure.code, 'ECONNRESET')
+  assert.equal(res.finish.reason.failure.message, 'Google Interactions fetch failed (ECONNRESET).')
 })
 

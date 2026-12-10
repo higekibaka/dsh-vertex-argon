@@ -648,7 +648,7 @@ test('argon_slice_file hot toggle: off/on/off emits added_tools(defer_loading) t
   assert.ok(JSON.stringify(sliceResult.result).includes('[File slice disabled after revoke]'))
 })
 
-test('tool-loop mid developer is deferred; no system_input may follow function_result or end the request', async () => {
+test('tool-loop mid developer flushes chronologically before assistant; no system_input may follow function_result or end the request', async () => {
   const bash = TOOL('bash')
   const mid = TOOL('mcp__mid')
   const user1 = user('run')
@@ -661,6 +661,18 @@ test('tool-loop mid developer is deferred; no system_input may follow function_r
   const asst2 = asst('done')
   const user2 = user('next')
 
+  // Preceding step right after devMid arrived mid-loop: Step 5 promotes mcp__mid and emits <system-reminder>.
+  const beforeAsst2 = await buildInteractionRequest(
+    {
+      provider: PROVIDER,
+      model: GOOGLE_API_MODEL,
+      maxTokens: 1024,
+      messages: [user1, call, result, devMid],
+      tools: [bash, mid],
+    },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  // Next step after asst2 + user2 must keep the exact prefix & top-level tools (prefix monotonicity).
   const midLoop = await buildInteractionRequest(
     {
       provider: PROVIDER,
@@ -672,16 +684,20 @@ test('tool-loop mid developer is deferred; no system_input may follow function_r
     { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
   )
   assert.deepEqual(inputTypes(midLoop), [
-    'user_input', 'function_call', 'function_result', 'model_output', 'system_input', 'user_input',
+    'user_input', 'function_call', 'function_result', 'user_input', 'model_output', 'user_input',
   ])
+  assert.deepEqual(midLoop.tools, beforeAsst2.tools, 'top-level tools must stay identical across consecutive steps')
+  assert.deepEqual(midLoop.input.slice(0, beforeAsst2.input.length), beforeAsst2.input, 'input prefix must stay byte-identical across consecutive steps')
   assert.equal(midLoop.input[2].type, 'function_result')
-  assert.notEqual(midLoop.input[3].type, 'system_input')
-  const midStep = midLoop.input[4]
-  assert.deepEqual(midStep.content, [{ type: 'text', text: 'Mid note' }])
-  assert.deepEqual(addedNames(midStep), ['mcp__mid'])
+  assert.equal(midLoop.input[3].type, 'user_input')
+  assert.ok(midLoop.input[3].content[0].text.includes('Mid note'))
+  assert.ok(topLevelNames(midLoop).includes('mcp__mid'))
+  assert.equal(systemInputs(midLoop).length, 0)
   assertNoDanglingSystemInput(midLoop, 'P3 mid loop')
+  assertNoSystemInputInFunctionResultTurn(midLoop, 'P3 mid loop')
 
-  // P3 promotion: a historical assistant immediately calling the freshly added tool promotes it into top-level tools.
+  // P3 promotion: a historical assistant immediately calling the freshly added tool keeps it promoted
+  // and keeps the developer note anchored chronologically right before that assistant turn (never sliding to tail).
   const callT = nativeToolAssistant([user1, call, result, devMid], 'fc-2', 'mcp__mid', {})
   const resultT = toolResult('fc-2', 'ok')
   const promoted = await buildInteractionRequest(
@@ -697,8 +713,10 @@ test('tool-loop mid developer is deferred; no system_input may follow function_r
   assert.ok(topLevelNames(promoted).includes('mcp__mid'), 'tool called mid-loop must be promoted into top-level tools')
   assert.equal(systemInputs(promoted).some(step => addedNames(step).includes('mcp__mid')), false)
   assert.equal(JSON.stringify(promoted).includes('[Tool availability update: tool-addition mcp__mid]'), false)
-  assert.ok(JSON.stringify(promoted.input.at(-1)).includes('Mid note'), 'deferred developer text must still reach the model through the tail system-reminder')
+  assert.deepEqual(promoted.input.slice(0, beforeAsst2.input.length), beforeAsst2.input, 'reminder must remain anchored before callT instead of sliding to tail')
+  assert.equal(JSON.stringify(promoted.input.at(-1)).includes('Mid note'), false, 'developer text must not slide past callT/resultT/user to the tail')
   assertNoDanglingSystemInput(promoted, 'P3 promotion')
+  assertNoSystemInputInFunctionResultTurn(promoted, 'P3 promotion')
 
   // P5 absolute tail: no user after dev_tail. A brand-new tool is promoted into top-level tools,
   // removals stay in the baseline and are announced through a tail <system-reminder> user_input.
@@ -1295,5 +1313,241 @@ test('mid-conversation system_input added_tools canonicalizes parameter keys det
   assert.deepEqual(Object.keys(added1.parameters.properties.alpha.properties), ['x', 'y'])
   assert.deepEqual(added1.parameters.required, ['beta', 'alpha'])
   assert.deepEqual(added1.parameters.properties.beta.enum, ['second', 'first'])
+})
+
+test('multi-step tool-loop prefix monotonicity: mid-loop system update anchors chronologically and never slides to tail', async () => {
+  const runCode = TOOL('run_code')
+  const inspect = TOOL('argon_inspect', { deferLoading: true })
+  const tools = [runCode, inspect]
+  const build = msgs => buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_NEON_MODEL, maxTokens: 65536, messages: [...msgs], tools },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  const nativeCall = (prefix, callId) => {
+    const content = [{ type: 'tool-call', id: callId, name: 'run_code', arguments: { code: callId } }]
+    return {
+      role: 'assistant',
+      content,
+      source: {
+        provider: PROVIDER,
+        model: GOOGLE_API_NEON_MODEL,
+        route: 'google-generative-ai',
+        replayState: {
+          response: {
+            api: INTERACTIONS_REPLAY_API,
+            provider: PROVIDER,
+            model: GOOGLE_API_NEON_MODEL,
+            route: 'google-generative-ai',
+            contentHash: contentHash(content),
+            historyHash: historyHash(prefix),
+            steps: [
+              { type: 'thought', summary: [{ type: 'text', text: 'thinking ' + callId }] },
+              { type: 'function_call', id: callId, name: 'run_code', arguments: { code: callId } },
+            ],
+          },
+        },
+      },
+    }
+  }
+  const nativeReply = (prefix, text) => {
+    const content = [{ type: 'text', text }]
+    return {
+      role: 'assistant',
+      content,
+      source: {
+        provider: PROVIDER,
+        model: GOOGLE_API_NEON_MODEL,
+        route: 'google-generative-ai',
+        replayState: {
+          response: {
+            api: INTERACTIONS_REPLAY_API,
+            provider: PROVIDER,
+            model: GOOGLE_API_NEON_MODEL,
+            route: 'google-generative-ai',
+            contentHash: contentHash(content),
+            historyHash: historyHash(prefix),
+            steps: [
+              { type: 'thought', summary: [{ type: 'text', text: 'done' }] },
+              { type: 'model_output', content: [{ type: 'text', text }] },
+            ],
+          },
+        },
+      },
+    }
+  }
+
+  const msgs = [sys('Base system v1', 'sys-0'), user('Turn 1 prompt')]
+  const reqT1S01 = await build(msgs)
+  assert.equal(reqT1S01.system_instruction, 'Base system v1')
+
+  // T1S02: tool call completes, skill loads and appends updated system/message + notice user_message
+  msgs.push(nativeCall(msgs, 'fc-1'), toolResult('fc-1', 'skill loaded'))
+  msgs.push(sys('Updated system v2 with office skill', 'sys-1'), user('notice-1'))
+  const reqT1S02 = await build(msgs)
+
+  // T1S03: next tool-loop step
+  msgs.push(nativeCall(msgs, 'fc-2'), toolResult('fc-2', 'step 2 ok'), user('notice-2'))
+  const reqT1S03 = await build(msgs)
+
+  // T1S04: another tool-loop step with no notice user_message
+  msgs.push(nativeCall(msgs, 'fc-3'), toolResult('fc-3', 'step 3 ok'))
+  const reqT1S04 = await build(msgs)
+
+  // T2S01: simulating a failed attempt (no assistant written) followed by new user turn
+  msgs.push(user('Turn 2 continue'))
+  const reqT2S01 = await build(msgs)
+
+  // T2S15: assistant finally completes without a tool call, then Turn 4 user arrives
+  msgs.push(nativeReply(msgs, 'Turn 2 complete'), user('Turn 4 prompt'))
+  const reqT4S01 = await build(msgs)
+
+  // T4S02: next step inside Turn 4
+  msgs.push(nativeCall(msgs, 'fc-4'), toolResult('fc-4', 'step 4 ok'), user('notice-4'))
+  const reqT4S02 = await build(msgs)
+
+  const timeline = [
+    ['T1S01', reqT1S01],
+    ['T1S02', reqT1S02],
+    ['T1S03', reqT1S03],
+    ['T1S04', reqT1S04],
+    ['T2S01', reqT2S01],
+    ['T4S01', reqT4S01],
+    ['T4S02', reqT4S02],
+  ]
+  const reminderIndex = reqT1S02.input.findIndex(
+    s => s.type === 'user_input' && s.content?.some(b => b.type === 'text' && b.text.includes('Updated system v2 with office skill')),
+  )
+  assert.equal(reminderIndex, reqT1S02.input.length - 1, 'T1S02 emits the fallback reminder at its tail')
+
+  for (let i = 0; i < timeline.length; i++) {
+    const [label, req] = timeline[i]
+    assert.equal(req.system_instruction, 'Base system v1', label + ': system_instruction must stay immutable')
+    assert.deepEqual(req.tools, reqT1S01.tools, label + ': top-level tools must stay immutable')
+    assertNoDanglingSystemInput(req, label)
+    assertNoSystemInputInFunctionResultTurn(req, label)
+    if (i > 0) {
+      const [prevLabel, prevReq] = timeline[i - 1]
+      assert.deepEqual(
+        req.input.slice(0, prevReq.input.length),
+        prevReq.input,
+        `${label} must preserve ${prevLabel} input[] prefix byte-for-byte`,
+      )
+    }
+    if (i >= 1) {
+      const reminders = req.input
+        .map((s, idx) => ({ idx, s }))
+        .filter(({ s }) => s.type === 'user_input' && s.content?.some(b => b.type === 'text' && b.text.includes('Updated system v2 with office skill')))
+      assert.equal(reminders.length, 1, label + ': system update reminder must appear exactly once')
+      assert.equal(reminders[0].idx, reminderIndex, label + ': system update reminder must stay anchored at index ' + reminderIndex)
+      assert.equal(systemInputs(req).length, 0, label + ': anchored reminder must not re-emit as a later system_input')
+    }
+  }
+})
+
+test('mid-tool-loop tool removal and removal-then-readd avoid duplicate or contradictory reminders and satisfy all HTTP 400 red lines', async () => {
+  const bash = TOOL('bash')
+  const helperV1 = TOOL('helper', { description: 'helper v1' })
+  const helperV2 = TOOL('helper', { description: 'helper v2' })
+
+  // Case A: mid-loop removal across multiple tool-loop steps, then clean user turn emits formal removed_tools.
+  const u1 = user('start')
+  const a1 = nativeToolAssistant([u1], 'fc-1', 'bash', { cmd: '1' })
+  const r1 = toolResult('fc-1', 'ok1')
+  const devRem = dev('dev-rem', [{ type: 'tool-removal', toolName: 'helper' }])
+  const step2 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devRem], tools: [bash, helperV1] },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  const a2 = nativeToolAssistant([u1, a1, r1, devRem], 'fc-2', 'bash', { cmd: '2' })
+  const r2 = toolResult('fc-2', 'ok2')
+  const step3 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devRem, a2, r2], tools: [bash, helperV1] },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  assert.deepEqual(step3.input.slice(0, step2.input.length), step2.input, 'Case A: step 3 preserves step 2 prefix')
+  const remCountStep3 = step3.input.filter(s => s.type === 'user_input' && JSON.stringify(s).includes('tool-removal helper')).length
+  assert.equal(remCountStep3, 1, 'Case A: removal reminder must not duplicate on subsequent tool-loop steps')
+
+  const a3 = asst('all done')
+  const u2 = user('next turn')
+  const step4 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devRem, a2, r2, a3, u2], tools: [bash, helperV1] },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  assert.deepEqual(step4.input.slice(0, step3.input.length), step3.input, 'Case A: step 4 preserves step 3 prefix')
+  assert.ok(topLevelNames(step4).includes('helper'), 'Case A Red Line 3: baseline removed tool stays in top-level tools')
+  const sysStepsA = systemInputs(step4)
+  assert.equal(sysStepsA.length, 1, 'Case A: clean user turn emits formal removed_tools system_input')
+  assert.deepEqual(sysStepsA[0].removed_tools, [{ type: 'function', name: 'helper' }])
+  assert.equal(sysStepsA[0].added_tools, undefined)
+  assert.equal('content' in sysStepsA[0], false, 'Case A: pure tool removal omits content')
+  assertNoDanglingSystemInput(step4, 'Case A')
+  assertNoSystemInputInFunctionResultTurn(step4, 'Case A')
+
+  // Case B: same-window removal-then-readd mid-loop must NOT emit contradictory tool-removal prose,
+  // and must emit legal same-step removed_tools + added_tools replacement on the next clean user turn.
+  const devReplace = dev('dev-replace', [
+    { type: 'tool-removal', toolName: 'helper' },
+    { type: 'tool-addition', toolName: 'helper' },
+  ])
+  const toolHistoryB = {
+    tools: [bash, helperV1],
+    updates: [{ messageId: 'dev-replace', additions: [helperV2] }],
+  }
+  const repStep2 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devReplace], tools: [bash, helperV2], toolHistory: toolHistoryB },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  const repReminder = repStep2.input.at(-1).content[0].text
+  assert.ok(repReminder.includes('helper will become available on the next user turn'), 'Case B: announces deferred re-addition')
+  assert.equal(repReminder.includes('tool-removal helper'), false, 'Case B: must not emit contradictory tool-removal line when tool is active again')
+
+  const a2b = nativeToolAssistant([u1, a1, r1, devReplace], 'fc-2b', 'bash', { cmd: '2b' })
+  const r2b = toolResult('fc-2b', 'ok2b')
+  const repStep3 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devReplace, a2b, r2b], tools: [bash, helperV2], toolHistory: toolHistoryB },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  assert.deepEqual(repStep3.input.slice(0, repStep2.input.length), repStep2.input, 'Case B: step 3 preserves step 2 prefix without duplicating reminder')
+  assert.equal(repStep3.input.filter(s => s.type === 'user_input' && JSON.stringify(s).includes('will become available')).length, 1)
+
+  const repStep4 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devReplace, a2b, r2b, asst('done'), user('turn 2')], tools: [bash, helperV2], toolHistory: toolHistoryB },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  const sysStepsB = systemInputs(repStep4)
+  assert.equal(sysStepsB.length, 1)
+  assert.deepEqual(sysStepsB[0].removed_tools, [{ type: 'function', name: 'helper' }], 'Case B Red Line 2: must remove before re-adding baseline tool')
+  assert.deepEqual(addedNames(sysStepsB[0]), ['helper'])
+  assert.equal(sysStepsB[0].added_tools[0].description, 'helper v2')
+  assert.equal('content' in sysStepsB[0], false)
+  assertNoDanglingSystemInput(repStep4, 'Case B')
+  assertNoSystemInputInFunctionResultTurn(repStep4, 'Case B')
+
+  // Case C: cross-step removal (before a2) then re-add (before a3) within the same tool loop, then clean user turn.
+  const devReadd = dev('dev-readd', [{ type: 'tool-addition', toolName: 'helper' }])
+  const toolHistoryC = {
+    tools: [bash, helperV1],
+    updates: [
+      { messageId: 'dev-rem', additions: [] },
+      { messageId: 'dev-readd', additions: [helperV2] },
+    ],
+  }
+  const cStep3 = await buildInteractionRequest(
+    { provider: PROVIDER, model: GOOGLE_API_MODEL, maxTokens: 1024, messages: [u1, a1, r1, devRem, a2, r2, devReadd, asst('done'), user('turn 2')], tools: [bash, helperV2], toolHistory: toolHistoryC },
+    { route: 'google-generative-ai', interactionsToolRetrieval: 'explicit' },
+  )
+  const remindersC = cStep3.input.filter(s => s.type === 'user_input' && s.content?.[0]?.text?.startsWith('<system-reminder>'))
+  assert.equal(remindersC.length, 2)
+  assert.ok(remindersC[0].content[0].text.includes('tool-removal helper'))
+  assert.ok(remindersC[1].content[0].text.includes('helper will become available on the next user turn'))
+  assert.equal(remindersC[1].content[0].text.includes('tool-removal helper'), false)
+  const sysStepsC = systemInputs(cStep3)
+  assert.equal(sysStepsC.length, 1)
+  assert.deepEqual(sysStepsC[0].removed_tools, [{ type: 'function', name: 'helper' }])
+  assert.deepEqual(addedNames(sysStepsC[0]), ['helper'])
+  assert.equal(sysStepsC[0].added_tools[0].description, 'helper v2')
+  assertNoDanglingSystemInput(cStep3, 'Case C')
+  assertNoSystemInputInFunctionResultTurn(cStep3, 'Case C')
 })
 

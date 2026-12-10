@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.6.1] - 2026-12-10
+
+### Fixed
+- **Interactions Nested Transport Error Code Surfacing (`interaction-transport.js`, `test/interaction-transport.test.mjs`, `test/interactions.test.mjs`)**:
+  - Updated `transportError()` to extract the primary allowlisted transport error code from the full `error` / `cause` / `AggregateError.errors` chain via `fetchErrorCodes()` (e.g. Node `undici` `TypeError('fetch failed', { cause: Error(code: 'ECONNRESET') })` where top-level `error.code` is `undefined`), surfacing it on `wrapped.code` and in the default transport failure message (e.g. `Google Interactions fetch failed (ECONNRESET).`) instead of falling back to generic `ARGON_INTERACTIONS` / `Google Interactions fetch failed.`, while keeping arbitrary upstream messages and non-allowlisted codes out of error messages.
+- **Chronological Mid-Loop `<system-reminder>` Anchoring & Prefix-Cache Monotonicity (`interactions-input.js`, `test/mid-conversation.test.mjs`)**:
+  - Extracted Step 5 tail fallback into `flushPendingAsFallbackReminder()` and invoked it right before emitting `assistant` steps as well as at the absolute tail, preventing mid-tool-loop `system` / `developer` updates (e.g. skill-triggered `system/message` updates after a `function_result`) from sliding to the tail on every subsequent tool-loop step and repeatedly busting Gemini 4 implicit prefix cache.
+  - Preserved true server-active tool state (`pending.activeBeforeWindow` / `hadEffectiveRemoval`) across mid-loop flushes with per-tool announcement deduplication (`announcedFallbackRemovals` / `announcedFallbackDeferredAdds`) and non-contradictory prose when a tool is removed and re-added before the next clean user turn, keeping all three Interactions `v1beta` HTTP 400 red lines intact.
+
 ## [2.6.0] - 2026-12-06
 
 ### Added

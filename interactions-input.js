@@ -982,6 +982,8 @@ export async function buildInteractionRequest(options, settings = {}) {
       activeBeforeWindow: new Set(activeToolNames),
       hadEffectiveRemoval: new Set(),
       hasActivity: false,
+      announcedFallbackRemovals: new Set(),
+      announcedFallbackDeferredAdds: new Set(),
     })
     let pending = createEmptyPending()
 
@@ -1015,10 +1017,12 @@ export async function buildInteractionRequest(options, settings = {}) {
         } else if (block?.type === 'tool-addition') {
           if (typeof block.toolName === 'string' && !activeToolNames.has(block.toolName) && (currentSchemaByName.has(block.toolName) || latestSchemaByName.has(block.toolName))) {
             activeToolNames.add(block.toolName)
+            pending.announcedFallbackRemovals.delete(block.toolName)
           }
         } else if (block?.type === 'tool-removal') {
           if (typeof block.toolName === 'string' && activeToolNames.has(block.toolName)) {
             activeToolNames.delete(block.toolName)
+            pending.announcedFallbackDeferredAdds.delete(block.toolName)
             if (pending.activeBeforeWindow.has(block.toolName)) {
               pending.hadEffectiveRemoval.add(block.toolName)
             }
@@ -1068,6 +1072,49 @@ export async function buildInteractionRequest(options, settings = {}) {
         input.push(step)
       }
       pending = createEmptyPending()
+    }
+
+    const flushPendingAsFallbackReminder = () => {
+      if (!pending.hasActivity) return
+      const tailRemoved = [...pending.activeBeforeWindow].filter(
+        name => !activeToolNames.has(name),
+      )
+      const tailAdded = [...activeToolNames].filter(
+        name => !pending.activeBeforeWindow.has(name) || pending.hadEffectiveRemoval.has(name),
+      )
+      const reminderLines = [...pending.texts]
+      for (const name of tailAdded) {
+        if (!baselineToolNames.has(name) && !everEmittedInAddedTools.has(name)) {
+          baselineToolNames.add(name)
+          const promotedSchema = currentSchemaByName.get(name) ?? latestSchemaByName.get(name)
+          if (promotedSchema) baselineSchemaByName.set(name, promotedSchema)
+          pending.activeBeforeWindow.add(name)
+          pending.hadEffectiveRemoval.delete(name)
+        } else if (!pending.announcedFallbackDeferredAdds.has(name)) {
+          pending.announcedFallbackDeferredAdds.add(name)
+          reminderLines.push('[Tool availability update: ' + name + ' will become available on the next user turn]')
+        }
+      }
+      for (const name of tailRemoved) {
+        if (!pending.announcedFallbackRemovals.has(name)) {
+          pending.announcedFallbackRemovals.add(name)
+          reminderLines.push('[Tool availability update: tool-removal ' + name + ']')
+        }
+      }
+      if (reminderLines.length > 0) {
+        const escaped = reminderLines.join('\n\n').replaceAll('</system-reminder>', '<\\/system-reminder>')
+        input.push({
+          type: 'user_input',
+          content: [{ type: 'text', text: '<system-reminder>\n' + escaped + '\n</system-reminder>' }],
+        })
+      }
+      pending.texts = []
+      const hasUnflushedToolDelta =
+        [...pending.activeBeforeWindow].some(name => !activeToolNames.has(name) || pending.hadEffectiveRemoval.has(name)) ||
+        [...activeToolNames].some(name => !pending.activeBeforeWindow.has(name) || pending.hadEffectiveRemoval.has(name))
+      if (!hasUnflushedToolDelta) {
+        pending = createEmptyPending()
+      }
     }
 
     // Step 4: Main loop preserving original message indices for historyHash & toolPlansByIndex
@@ -1145,15 +1192,12 @@ export async function buildInteractionRequest(options, settings = {}) {
           const { names: searchedNames, hasUnparseableSearchStep } = extractToolSearchReferencedNames(replay.steps)
           for (const name of searchedNames) priorNativeToolSearchNames.add(name)
           if (hasUnparseableSearchStep) sawUnparseablePriorToolSearch = true
-          if (pending.hasActivity) {
-            for (const name of searchedNames) promoteBufferedToolToBaseline(name)
-            if (hasUnparseableSearchStep) {
-              for (const name of activeToolNames) promoteBufferedToolToBaseline(name)
-            }
-          }
         }
+        // Flush pending mid-loop updates chronologically before assistant turns so what Step 5
+        // emitted at the tail of the prior request stays anchored in the prefix instead of
+        // sliding to the tail on every subsequent tool-loop step.
         if (pending.hasActivity) {
-          for (const call of calls) promoteBufferedToolToBaseline(call.name)
+          flushPendingAsFallbackReminder()
         }
         for (const call of calls) {
           const matchIndex = findUnclaimedToolResultIndex(messages, position + 1, call.id, claimedToolIndices)
@@ -1195,34 +1239,7 @@ export async function buildInteractionRequest(options, settings = {}) {
     appendTurn1PostUserTextsOnce()
 
     // Step 5: Absolute-tail P5 HTTP 400 fallback (never emit dangling system_input at tail)
-    if (pending.hasActivity) {
-      const tailRemoved = [...pending.activeBeforeWindow].filter(
-        name => !activeToolNames.has(name) || pending.hadEffectiveRemoval.has(name),
-      )
-      const tailAdded = [...activeToolNames].filter(
-        name => !pending.activeBeforeWindow.has(name) || pending.hadEffectiveRemoval.has(name),
-      )
-      const reminderLines = [...pending.texts]
-      for (const name of tailAdded) {
-        if (!baselineToolNames.has(name) && !everEmittedInAddedTools.has(name)) {
-          baselineToolNames.add(name)
-          const promotedSchema = currentSchemaByName.get(name) ?? latestSchemaByName.get(name)
-          if (promotedSchema) baselineSchemaByName.set(name, promotedSchema)
-        } else {
-          reminderLines.push('[Tool availability update: ' + name + ' will become available on the next user turn]')
-        }
-      }
-      for (const name of tailRemoved) {
-        reminderLines.push('[Tool availability update: tool-removal ' + name + ']')
-      }
-      if (reminderLines.length > 0) {
-        const escaped = reminderLines.join('\n\n').replaceAll('</system-reminder>', '<\\/system-reminder>')
-        input.push({
-          type: 'user_input',
-          content: [{ type: 'text', text: '<system-reminder>\n' + escaped + '\n</system-reminder>' }],
-        })
-      }
-    }
+    flushPendingAsFallbackReminder()
 
     // Step 6: Assemble top-level request.tools preserving declaration order (Red Line 3)
     const seenBaseline = new Set()

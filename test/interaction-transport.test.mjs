@@ -528,3 +528,77 @@ test('P1-8 & P2: dual error.status/error.code extraction (including HTTP 402) an
   assert.equal(inferInteractionsApiVersion('https://proxy.example/interactions', google), 'v1beta')
 })
 
+test('nested Node fetch cause codes (without top-level code) surface in error.code and message without leaking secrets', async () => {
+  // 1) Real Node undici fetch() shape: TypeError('fetch failed', { cause: Error(code: 'ECONNRESET') }) with no top-level code.
+  const nestedReset = fixture(async () => {
+    const inner = Object.assign(new Error('SECRET_KEY read ECONNRESET'), { code: 'ECONNRESET' })
+    throw new TypeError('fetch failed', { cause: inner })
+  })
+  await assert.rejects(nestedReset.create({ input: 'SECRET_REQUEST' }), error => {
+    assert.equal(error.name, 'TypeError')
+    assert.equal(error.code, 'ECONNRESET')
+    assert.equal(error.message, 'Google Interactions fetch failed (ECONNRESET).')
+    assert.equal(error.cause.code, undefined)
+    assert.equal(error.cause.cause.code, 'ECONNRESET')
+    return safeFailure(error, 'fetch', undefined)
+  })
+
+  // 2) Nested SSE stream drop retains HTTP 200 and includes the allowlisted code.
+  let chunks = 0
+  const dropStream = new ReadableStream({
+    pull(controller) {
+      if (chunks++ === 0) controller.enqueue(new TextEncoder().encode('data: {"interaction":{"id":"created"}}\n\n'))
+      else controller.error(new TypeError('terminated', { cause: Object.assign(new Error('SECRET_PROVIDER'), { code: 'ECONNRESET' }) }))
+    },
+  }, { highWaterMark: 0 })
+  const streamReset = fixture(async () => new Response(dropStream, { headers: { 'Content-Type': 'text/event-stream' } }))
+  const events = await streamReset.create({ stream: true })
+  assert.equal((await events.next()).value.interaction.id, 'created')
+  await assert.rejects(events.next(), error => {
+    assert.equal(error.code, 'ECONNRESET')
+    assert.equal(error.message, 'Google Interactions stream failed (HTTP 200 ECONNRESET).')
+    return safeFailure(error, 'stream', 200)
+  })
+
+  // 3) AggregateError inside cause (e.g. Node autoSelectFamily ECONNREFUSED) surfaces allowlisted code.
+  const aggFail = fixture(async () => {
+    const agg = new AggregateError([Object.assign(new Error('SECRET_KEY connect ECONNREFUSED'), { code: 'ECONNREFUSED' })], 'SECRET_PROVIDER')
+    throw new TypeError('fetch failed', { cause: agg })
+  })
+  await assert.rejects(aggFail.create({}), error => {
+    assert.equal(error.code, 'ECONNREFUSED')
+    assert.equal(error.message, 'Google Interactions fetch failed (ECONNREFUSED).')
+    return safeFailure(error, 'fetch', undefined)
+  })
+
+  // 4) Bare TypeError('fetch failed') falls back to FETCH_FAILED.
+  const bareFetchFail = fixture(async () => { throw new TypeError('fetch failed') })
+  await assert.rejects(bareFetchFail.create({}), error => {
+    assert.equal(error.code, 'FETCH_FAILED')
+    assert.equal(error.message, 'Google Interactions fetch failed (FETCH_FAILED).')
+    return safeFailure(error, 'fetch', undefined)
+  })
+
+  // 5) Non-allowlisted custom codes never enter message, and nested non-allowlisted codes are not promoted.
+  const unallowlistedNested = fixture(async () => {
+    const inner = Object.assign(new Error('SECRET_KEY'), { code: 'SECRET_CUSTOM_CODE' })
+    throw new TypeError('SECRET_PROVIDER', { cause: inner })
+  })
+  await assert.rejects(unallowlistedNested.create({}), error => {
+    assert.equal(error.code, undefined)
+    assert.equal(error.message, 'Google Interactions fetch failed.')
+    assert.equal(error.phase, 'fetch')
+    assert.equal(error.status, undefined)
+    return true
+  })
+
+  const unallowlistedTop = fixture(async () => {
+    throw Object.assign(new Error('SECRET_PROVIDER'), { code: 'CUSTOM_LOCAL_ERR' })
+  })
+  await assert.rejects(unallowlistedTop.create({}), error => {
+    assert.equal(error.code, 'CUSTOM_LOCAL_ERR')
+    assert.equal(error.message, 'Google Interactions fetch failed.')
+    return safeFailure(error, 'fetch', undefined)
+  })
+})
+

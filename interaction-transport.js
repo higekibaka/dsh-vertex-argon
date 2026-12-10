@@ -1,7 +1,7 @@
 import { shared } from './runtime.js'
 import { readBoundedJson } from './bounded-json.js'
 import { parseUpstreamRetryDelayMs } from './generate-content.js'
-import { normalizeUpstreamErrorCode } from './diagnostics.js'
+import { normalizeUpstreamErrorCode, fetchErrorCodes } from './diagnostics.js'
 const { attributionHeaders } = await shared('@deepseek-ai/dsh-llm')
 
 // Raw REST avoids stale generated Interactions schemas; auth is refreshed per call.
@@ -60,9 +60,15 @@ function diagnosticCause(error, seen = new Set()) {
 function transportError(error, phase, status, message) {
   if (error instanceof TransportError && error.phase === phase && error.status === status) return error
   const cause = diagnosticCause(error)
-  const wrapped = new TransportError(message ?? ('Google Interactions ' + phase + ' failed' + (status === undefined ? '' : ' (HTTP ' + status + ')') + '.'), cause ? { cause } : undefined)
+  const safeCode = fetchErrorCodes(error)[0]
+  const detail = [
+    status === undefined ? undefined : 'HTTP ' + status,
+    safeCode,
+  ].filter(Boolean).join(' ')
+  const wrapped = new TransportError(message ?? ('Google Interactions ' + phase + ' failed' + (detail ? ' (' + detail + ')' : '') + '.'), cause ? { cause } : undefined)
   wrapped.name = cause?.name ?? 'Error'
-  if (cause?.code !== undefined) wrapped.code = cause.code
+  const code = cause?.code ?? safeCode
+  if (code !== undefined) wrapped.code = code
   wrapped.phase = phase
   if (status !== undefined) wrapped.status = status
   if (phase === 'pre-dispatch') wrapped.requestSubmitted = false
