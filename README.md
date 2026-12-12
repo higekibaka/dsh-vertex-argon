@@ -4,7 +4,7 @@
 
 **面向 [DeepSeek Harness](<https://github.com/deepseek-ai/deepseek-harness>) 的 Google 官方双通道（Vertex AI + Gemini Developer API）Gemini 4 适配器，原生支持 Carbon、Hydrogen 与 Neon 六个活跃模型路由（已废弃的 `gemini-4-argon` 自动兼容路由至 `gemini-4-carbon`）、GenerateContent / Interactions 双协议、65K+ 多跳长解码与请求级诊断。**
 
-- **当前版本**：`2.6.1`（[CHANGELOG.md](<CHANGELOG.md>)）
+- **当前版本**：`2.6.2`（[CHANGELOG.md](<CHANGELOG.md>)）
 - **npm 包名**：`dsh-vertex-argon`（保留既有包名、官方通道路由与本地存储域 ID，官方通道用户可直接原地升级；`2.0.0` 已移除 `1.6.x` 非官方反代通道）
 - **运行要求**：DSH `>=0.2.0-rc.2`，Node.js `^22.19.0 || >=24.0.0`（见 [package.json](<package.json>)）
 
@@ -78,6 +78,8 @@ dsh plugin --profile desktop add dsh-vertex-argon
 ---
 
 ## GenerateContent：长解码与四项韧性机制
+
+Gemini Developer API 的 GenerateContent 请求会显式发送 `store: false`，包括续传和重试；插件不会向 Vertex AI 添加该字段。此行为与 Interactions 的存储许可分开。
 
 开启 `longDecode` 后，Vertex AI 使用 `v1beta1`，Gemini API 使用 `v1beta`（实现见 [generate-content.js](<generate-content.js>)，完整契约见 [协议合同](<docs/implementation/DECISIONS.md>)）。关闭 `longDecode` 仅停用跨跳续传与仅思考自愈，首包零交付重试和阶段看门狗依然生效。
 

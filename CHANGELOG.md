@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.6.2] - 2026-12-12
+
+### Changed
+- **Explicit `store: false` on Gemini Developer API GenerateContent (`adapter.js`, `generate-content.js`, `test/gemini-gc-tier.test.mjs`)**:
+  - Set `store: false` on outbound Gemini Developer API (`google-generative-ai`) GenerateContent requests in both `config` and post-conversion top-level JSON body / `httpOptions.extraBody` so `@google/genai <2.31` (including host `2.21.0`) reliably disables project-level request logging across all continuation/retry hops while never emitting an unsupported `store` field to Vertex AI (`google-vertex`).
+
 ## [2.6.1] - 2026-12-10
 
 ### Fixed

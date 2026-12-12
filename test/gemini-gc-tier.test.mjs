@@ -110,3 +110,34 @@ test('GC invalid per-hop counters stay unknown and never retain arbitrary upstre
   assert.doesNotMatch(JSON.stringify(diagnostic),/"bad"/)
  }
 })
+
+test('Gemini GenerateContent always sends top-level store: false across hops while Vertex omits store',async()=>{
+ const old=globalThis.fetch,wire=[]
+ globalThis.fetch=async(url,init)=>{wire.push({url:String(url),body:JSON.parse(init.body)});return wire.length===1?sse(row('CONTINUATION','cp-store'),'standard'):sse(row('STOP'),'standard')}
+ try{
+  const cfg={googleProtocol:'generate-content',vertexProtocol:'generate-content',longDecode:true,routes:{hasGoogle:true,hasVertex:true}}
+  for await(const _ of createArgonAdapter(ctx,cfg).stream(input)){}
+  assert.equal(wire.length,2)
+  assert.equal(wire[0].body.store,false)
+  assert.equal(wire[1].body.store,false)
+  assert.equal(wire[0].body.generationConfig?.store,undefined)
+
+  // Caller extraBody store: true cannot override store: false on Gemini Developer API.
+  const unpatch=ensureGemini4ApiClientPatch()
+  try{
+   const {GoogleGenAI}=await shared('@google/genai')
+   const client=new GoogleGenAI({apiKey:'offline-fixture',httpOptions:{extraBody:{store:true}}})
+   const stream=await client.models.generateContentStream({model:'gemini-4-argon',contents:'offline',config:{automaticContinuation:false,httpOptions:{extraBody:{store:true},[LONG_DECODE_SYMBOL]:{enabled:false,store:false}}}})
+   for await(const _ of stream){}
+   assert.equal(wire[2].body.store,false)
+  }finally{unpatch()}
+
+  // Vertex AI GenerateContent must never receive unsupported top-level store.
+  const vertexRequests=[]
+  const vStream=await continueArgonRequestStream({isVertexAI:()=>true},async req=>{vertexRequests.push({body:JSON.parse(req.body),extraBody:req.httpOptions?.extraBody});return(async function*(){yield{json:async()=>row('STOP')}})()},{body:JSON.stringify({contents:[]})},{enabled:false,store:false})
+  for await(const _ of vStream){}
+  assert.equal(vertexRequests.length,1)
+  assert.equal('store' in vertexRequests[0].body,false)
+  assert.equal(vertexRequests[0].extraBody?.store,undefined)
+ }finally{globalThis.fetch=old}
+})

@@ -1,9 +1,9 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.1）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.2）
 
-- **用户工程版本**：`2.6.1`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.6.2`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.6.1` 修复两项 Interactions 稳定性与可观测性问题：（a）工具循环中途 `system` / `developer` 更新的 `<system-reminder>` 按时间原位锚定，避免跨步拖移至尾部反复击穿 Gemini 4 隐式前缀缓存；（b）`transportError()` 通过白名单 `fetchErrorCodes()` 递归解包 Node.js `fetch()` 深层 `cause` / `AggregateError.errors` 网络错误码（如 `ECONNRESET`、`ECONNREFUSED`），透出至 `error.code` 与默认报错文案，避免笼统回落为 `ARGON_INTERACTIONS`。
-- **验证状态**：2026-12-10 完成 `v2.6.1` 离线全量回归（挂载本机既有 React `19.2.0` 路径作为 `NODE_PATH`：**42 个测试文件，829 项测试，829 通过，0 失败，0 跳过**；`git diff --check` 退出码 `0`）。
+- **本轮范围**：`v2.6.2` 为 Gemini Developer API 的 GenerateContent 显式设置 `store: false`，覆盖 SDK 转换、续传和调用方额外参数；不向 Vertex AI 增加此字段。
+- **验证状态**：2026-12-12，Windows + Node.js `v24.12.0` + React `19.2.0`，先加载 `offline-guard.mjs` 再加载 `host-loader.mjs`，`--test-isolation=none` 全量离线测试 **830 通过，0 失败，0 跳过**。未发真实模型请求。
 
 ## 1. 生产文件边界
 

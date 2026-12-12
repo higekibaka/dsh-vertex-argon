@@ -1,4 +1,6 @@
-# Gemini 4 Adapter（dsh-vertex-argon）核心技术决定与协议合同（v2.6.1）
+# Gemini 4 Adapter（dsh-vertex-argon）核心技术决定与协议合同（v2.6.2）
+
+GenerateContent 仅在 Gemini Developer API 路由显式请求 `store: false`，并在 SDK 转换后再次设置出站值；不向 Vertex AI 增加该字段。
 
 本文区分当前实现合同与历史实测；验证来源与本轮结果见 [STATUS.md](<STATUS.md>)。
 

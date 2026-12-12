@@ -242,6 +242,14 @@ export async function continueArgonRequestStream(apiClient, original, request, m
       // tier for Standard at JSON serialization, without losing JSON responseFormat.
       httpOptions.extraBody = { ...httpOptions.extraBody, service_tier: meta.serviceTier === 'standard' ? undefined : meta.serviceTier }
     }
+    // Gemini Developer API accepts top-level store (bool) to disable project
+    // logging. Apply after SDK conversion so @google/genai <2.31 cannot drop it
+    // and Vertex AI never receives an unsupported field.
+    if (!apiClient.isVertexAI?.() && typeof meta.store === 'boolean') {
+      baseBody.store = meta.store
+      initialBody = JSON.stringify(baseBody)
+      httpOptions.extraBody = { ...httpOptions.extraBody, store: meta.store }
+    }
     let continuationBody = baseBody
     let token = baseBody.continuationToken
     let retriesWithoutProgress = 0

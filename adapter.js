@@ -790,6 +790,7 @@ export function gemini4StreamSimple(
               },
             } : {}),
             automaticContinuation: false,
+            ...(requestModel.api === 'google-generative-ai' ? { store: false } : {}),
             thinkingConfig: { thinkingLevel: level.toUpperCase(), includeThoughts: true },
             httpOptions: {
               ...sanitizedHttpOptions,
@@ -797,6 +798,7 @@ export function gemini4StreamSimple(
               [ARGON_LONG_DECODE_SYMBOL]: {
                 enabled: longDecode !== false,
                 serviceTier: requestModel.api === 'google-generative-ai' ? servicePolicy.tier : undefined,
+                store: requestModel.api === 'google-generative-ai' ? false : undefined,
                 tracker,
               },
             },
