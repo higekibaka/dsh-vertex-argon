@@ -1,4 +1,4 @@
-# Gemini 4 Adapter（dsh-vertex-argon）核心技术决定与协议合同（v2.6.2）
+# Gemini 4 Adapter（dsh-vertex-argon）核心技术决定与协议合同（v2.6.3）
 
 GenerateContent 仅在 Gemini Developer API 路由显式请求 `store: false`，并在 SDK 转换后再次设置出站值；不向 Vertex AI 增加该字段。
 
@@ -22,6 +22,11 @@ GenerateContent 仅在 Gemini Developer API 路由显式请求 `store: false`，
 - [service-level.js](<../../service-level.js>) 保持既有能力矩阵：Google 路由两种协议支持 `standard` / `flex` / `priority`；Vertex GenerateContent 支持 `standard` / `priority` 及 `vertexPaygoOnly`；Vertex Interactions 仅允许 `standard` 且不允许 PayGo-only。
 - 不支持的组合发包前报 `ARGON_SERVICE_TIER_UNVERIFIED`，不暗中降级、升级或切换协议。离线矩阵校验不等于对应官方端点已获云端实测证明。
 - 请求层级与观测层级分别保存；Vertex 用 `traffic-type`，Google 使用响应头。思考档位按 `supportsXhighReasoning(modelId)` 分集：Carbon 与历史 Argon 兼容路由维持 `low` / `medium` / `high` 三档（`max` 收敛为 `high`），`xhigh` / `off` / `minimal` 仍在发包前拒绝；Hydrogen / Neon 放行 `low` / `medium` / `high` / `xhigh` 四档（`max` 收敛为 `xhigh`），`off` / `minimal` 发包前拒绝。全系 Gemini 4 模型在 GenerateContent 出站前均无条件剥离顶层、`config` 及 `httpOptions.extraBody` 中的显式 `cachedContent` / `cached_content`。收敛、双字段（`reasoning` / `reasoningEffort`）显式合法性与互斥检查，以及原生 `PiAiAdapter` / `piProvider.stream` / `streamSimple` 补丁在全边界一致生效（[index.js](<../../index.js>) `agent/request` 钩子、[adapter.js](<../../adapter.js>)、`interaction-adapter.js` 与 `interactions-input.js` 共享 `resolveGemini4ReasoningLevel`）。
+
+### 请求图片的硬上限与编码目标
+
+- GenerateContent 直接构造已解析的 `PiAiAdapter` 配置，需同时提供 `requestImageBudgetCount: 20` 和内部 `maxImageBytes`。20 MiB 的 Base64 总预算分摊后，RC1 单图有效上限为 786432 字节；50 张是独立的数量限制。
+- Interactions 的投影和实际读取共用 `interactionImageRequestTarget`，长边不超过 2048 像素，`maxImageBytes` 和 `imageTargetBytes` 均为 1 MiB。旧宿主仍可读取 `maxBytes`。
 
 ## 2. GenerateContent 长解码不变式
 

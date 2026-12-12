@@ -1498,7 +1498,10 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       streamIdleTimeoutMs: cfg.longDecode ? STREAM_READ_TIMEOUT_MS + 60000 : STREAM_READ_TIMEOUT_MS,
       maxRequestImageBytes: 20 * 1024 * 1024,
       requestImagePixelBudget: 2048 * 2048,
-      requestImageMaxBytes: 1024 * 1024,
+      // This is a resolved PiAiAdapter profile, not a provider config passed to resolveProfiles.
+      requestImageBudgetCount: 20,
+      maxImageBytes: 1024 * 1024,
+      requestImageMaxBytes: 1024 * 1024, // Pre-RC1 profile field.
       maxRequestImages: 50,
       imageOffloadCountQuantum: 10,
       retryPolicy: resolveRetryPolicy(undefined, 'local-vertex-argon'),

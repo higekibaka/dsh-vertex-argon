@@ -1,9 +1,10 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.2）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.3）
 
-- **用户工程版本**：`2.6.2`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.6.3`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.6.2` 为 Gemini Developer API 的 GenerateContent 显式设置 `store: false`，覆盖 SDK 转换、续传和调用方额外参数；不向 Vertex AI 增加此字段。
-- **验证状态**：2026-12-12，Windows + Node.js `v24.12.0` + React `19.2.0`，先加载 `offline-guard.mjs` 再加载 `host-loader.mjs`，`--test-isolation=none` 全量离线测试 **830 通过，0 失败，0 跳过**。未发真实模型请求。
+- **本轮范围**：`v2.6.3` 修正 DSH 0.3 RC1 的图片请求参数。GenerateContent 补全已解析的单图预算；Interactions 同步声明硬上限与编码目标，保留旧版字段。
+- **验证状态**：2026-12-13，Windows + Node.js `v24.12.0` + DSH 0.3 RC1，兼容性专项 28/28 通过。用相同测试对照 `v2.6.2`：全量 767 项，失败从 72 项降至 50 项，新增失败 0 项，跳过 0 项。剩余为界面、签名回放、错误响应和生命周期等既有用例，不能据此宣称全量通过。未向云端模型发请求。
+- **历史结果**：`v2.6.2` 的 `store: false` 修复在 2026-12-12 当时的环境下曾通过 830 项离线测试；与本轮宿主和测试集合不同。
 
 ## 1. 生产文件边界
 

@@ -45,6 +45,10 @@ import { createGoogleSignatureBridge } from '../google-signatures.js'
 const { googleProvider } = await shared('@earendil-works/pi-ai/providers/google')
 const { googleVertexProvider } = await shared('@earendil-works/pi-ai/providers/google-vertex')
 
+const nativeImagePolicy = {
+  maxRequestImageBytes: 20 * 1024 * 1024, requestImagePixelBudget: 2048 * 2048,
+  requestImageBudgetCount: 20, maxImageBytes: 1024 * 1024,
+}
 const config = { showInModelPicker: true, longDecode: true, contextWindow: 1048576, maxTokens: 65536, reasoning: 'medium' }
 const ctx = {
   get: k => k === 'launchEnvironment'
@@ -618,9 +622,7 @@ test('installGemini4PiAiPatch also protects direct google/gemini-4-argon calls',
       piProvider: customGoogle,
       reasoning: 'medium',
       streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520,
-      requestImagePixelBudget: 4194304,
-      requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'),
       modelErrors: new Map(),
       configuredMaxTokens: new Map([[MODEL, 65536]]),
@@ -664,9 +666,7 @@ test('installGemini4PiAiPatch supports xhigh and strips cachedContent on native 
       piProvider: customGoogle,
       reasoning: 'medium',
       streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520,
-      requestImagePixelBudget: 4194304,
-      requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'),
       modelErrors: new Map(),
       configuredMaxTokens: new Map([[NEON_MODEL, 65536]]),
@@ -1149,7 +1149,7 @@ function nativeFixture(route) {
   const piProvider = { ...base, id: provider, getModels: () => [model] }
   const profiles = new Map([[provider, {
     provider, displayName: provider, piProvider, reasoning: 'medium', streamIdleTimeoutMs: 300000,
-    maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+    ...nativeImagePolicy,
     retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[MODEL, 131072]]),
   }]])
   const adapter = new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => 'fixture-key', auth: { authContext: { env: async key => key === 'GOOGLE_CLOUD_API_KEY' ? 'fixture-key' : undefined, fileExists: async () => false } } })
@@ -1626,7 +1626,7 @@ test('installGemini4PiAiPatch covers pre-enabled models, provider.stream, PiAiAd
   try {
     const profiles = new Map([['google', {
       provider: 'google', displayName: 'Google', piProvider, reasoning: 'medium', streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[NEON_MODEL, 65536]]),
     }]])
     const piAdapter = new PiAiAdapter({
@@ -1755,7 +1755,7 @@ test('agent/request and native PiAiAdapter sync dual reasoning fields, protect n
     const piProvider = { ...baseGoogle, id: 'google', name: 'Google', getModels: () => [rawCarbon, rawNeon] }
     const profiles = new Map([['google', {
       provider: 'google', displayName: 'Google', piProvider, reasoning: 'high', streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[CARBON_MODEL, 65536], [NEON_MODEL, 65536]]),
     }]])
     const piAdapter = new PiAiAdapter({
@@ -1893,7 +1893,7 @@ test('third review fixes: onPayload maxOutputTokens cap, 1M long-decode ceiling,
     const piProvider = { ...baseGoogle, id: 'google', name: 'Google', getModels: () => [rawNeon] }
     const profiles = new Map([['google', {
       provider: 'google', displayName: 'Google', piProvider, reasoning: undefined, streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[NEON_MODEL, 131072]]),
     }]])
     const piAdapter = new PiAiAdapter({
@@ -1998,7 +1998,7 @@ test('fourth review fixes: extraBody thinking sanitization, omitted onPayload ma
     const piProvider = { ...baseGoogle, id: 'google', name: 'Google', getModels: () => [rawNeon] }
     const profiles = new Map([['google', {
       provider: 'google', displayName: 'Google', piProvider, reasoning: undefined, streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[NEON_MODEL, 131072]]),
     }]])
     const piAdapter = new PiAiAdapter({
@@ -2101,7 +2101,7 @@ test('fifth review fixes: extraBody reasoningEffort/null validation, pinned base
     const piProvider = { ...baseGoogle, id: 'google', name: 'Google', getModels: () => [rawNeon] }
     const profiles = new Map([['google', {
       provider: 'google', displayName: 'Google', piProvider, reasoning: undefined, streamIdleTimeoutMs: 300000,
-      maxRequestImageBytes: 20971520, requestImagePixelBudget: 4194304, requestImageMaxBytes: 1048576,
+      ...nativeImagePolicy,
       retryPolicy: resolveRetryPolicy(undefined, 'test'), modelErrors: new Map(), configuredMaxTokens: new Map([[NEON_MODEL, 131072]]),
     }]])
     const piAdapter = new PiAiAdapter({
@@ -2406,9 +2406,7 @@ test('issue #7: installGemini4PiAiPatch safely skips frozen/read-only/non-extens
     piProvider,
     reasoning: 'medium',
     streamIdleTimeoutMs: 300000,
-    maxRequestImageBytes: 20971520,
-    requestImagePixelBudget: 4194304,
-    requestImageMaxBytes: 1048576,
+    ...nativeImagePolicy,
     retryPolicy: resolveRetryPolicy(undefined, 'test'),
     modelErrors: new Map(),
     configuredMaxTokens,
@@ -2850,9 +2848,7 @@ test('GenerateContent unconditionally strips explicit cachedContent / cached_con
           piProvider,
           reasoning: 'medium',
           streamIdleTimeoutMs: 300000,
-          maxRequestImageBytes: 20971520,
-          requestImagePixelBudget: 4194304,
-          requestImageMaxBytes: 1048576,
+          ...nativeImagePolicy,
           retryPolicy: resolveRetryPolicy(undefined, 'test'),
           modelErrors: new Map(),
           configuredMaxTokens: new Map([[nativeId, 65536]]),

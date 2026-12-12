@@ -31,6 +31,17 @@ function assertAttribution(headers, sdkPrefix = false) {
     assert.equal([...headers.keys()].filter(k => k.toLowerCase() === name.toLowerCase()).length, 1)
   }
 }
+// Before RC1 the encoder took the abort signal as argument four, without a resize policy.
+const legacyEncoder = readRequestImageFile.length === 4
+const resizePolicy = { minShrinkFactor: 1.1, byteHeadroom: 0.95 }
+function assertImageBudget(target, protocol) {
+  if (protocol === 'interactions' || legacyEncoder) assert.equal(target.maxBytes, 1048576)
+  if (legacyEncoder && protocol === 'generate-content') return target.maxBytes
+  const limit = protocol === 'interactions' ? 1048576 : 786432
+  assert.equal(target.maxImageBytes, limit)
+  assert.equal(target.imageTargetBytes, limit)
+  return limit
+}
 const shapes = [
   [3840, 2160, [2048, 1152], [2730, 1536]],
   [2160, 3840, [1152, 2048], [1536, 2730]],
@@ -47,13 +58,19 @@ for (const protocol of ['interactions', 'generate-content']) for (const model of
     const targets = [], wire = []
     const attachments = {
       imageHostPath: () => undefined,
-      readImageRequest: async (image, target, signal) => { targets.push(target); return readRequestImageFile(cache, { ref: image, data }, target, signal) },
+      readImageRequest: async (image, target, signal) => {
+        targets.push(target)
+        const stored = { ref: image, data }
+        return legacyEncoder ? readRequestImageFile(cache, stored, target, signal)
+          : readRequestImageFile(cache, stored, target, resizePolicy, signal)
+      },
     }
     t.mock.method(globalThis, 'fetch', async (url, init) => { wire.push({ body: JSON.parse(init.body), headers: new Headers(init.headers) }); return response(url) })
     const adapter = createArgonAdapter(context(attachments), cfg(protocol))
     const target = adapter.imageRequestTarget(PROVIDER, model, ref)
     const expected = protocol === 'interactions' ? interactions : generate
-    assert.deepEqual(target, { width: expected[0], height: expected[1], maxBytes: 1024 * 1024 })
+    assert.deepEqual([target.width, target.height], expected)
+    const limit = assertImageBudget(target, protocol)
     const prepared = await adapter.prepareCall(PROVIDER, model)
     const chunks = await collect(prepared.stream(request(model, ref)))
     assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks.at(-1)))
@@ -64,7 +81,24 @@ for (const protocol of ['interactions', 'generate-content']) for (const model of
     assert.equal(images.length, 1)
     const bytes = Buffer.from(images[0], 'base64'), encoded = await sharp(bytes).metadata()
     assert.deepEqual([encoded.width, encoded.height], expected)
-    assert.ok(bytes.length <= target.maxBytes)
+    assert.ok(bytes.length > 0 && bytes.length <= limit)
+  })
+}
+for (const protocol of ['interactions', 'generate-content']) {
+  test(protocol + ': all six active routes set valid byte limits for a screenshot', () => {
+    const config = cfg(protocol)
+    Object.assign(config.routes, {
+      hasVertexCarbon: true, hasGoogleCarbon: true,
+      hasVertexHydrogen: true, hasGoogleHydrogen: true,
+      hasVertexNeon: true, hasGoogleNeon: true,
+    })
+    const adapter = createArgonAdapter(context(), config)
+    for (const family of ['carbon', 'hydrogen', 'neon']) for (const suffix of ['', '-google']) {
+      const model = `gemini-4-${family}${suffix}`
+      const target = adapter.imageRequestTarget(PROVIDER, model, { width: 1923, height: 1234 })
+      assert.deepEqual([target.width, target.height], [1923, 1234], model)
+      assertImageBudget(target, protocol)
+    }
   })
 }
 test('Interactions rejects absent, invalid and fractional dimensions before encoding or dispatch', async t => {
@@ -88,7 +122,7 @@ test('mixed route selection updates dimensions without reducing GenerateContent 
   assert.equal(adapter.imageRequestTarget(PROVIDER, MODEL, image).width, 2048)
 })
 test('wrapper delegates when there is no Interactions handler or provider is foreign', () => {
-  const marker = { width: 7, height: 8, maxBytes: 9 }, inner = { imageRequestTarget: () => marker }
+  const marker = { width: 7, height: 8, maxImageBytes: 9, imageTargetBytes: 9 }, inner = { imageRequestTarget: () => marker }
   assert.equal(new ArgonAdapter(inner, undefined, undefined, () => cfg()).imageRequestTarget(PROVIDER, MODEL, {}), marker)
   assert.equal(new ArgonAdapter(inner, undefined, () => {}, () => cfg()).imageRequestTarget('foreign', MODEL, {}), marker)
 })

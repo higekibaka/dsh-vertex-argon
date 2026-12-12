@@ -2,6 +2,11 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [2.6.3] - 2026-12-13
+
+### Fixed
+- Restore image input on DSH 0.3 RC1 for both Vertex AI and the Gemini Developer API. GenerateContent now supplies the resolved per-image budget and allocation count; Interactions supplies both the hard byte cap and the encoding target, retaining the 0.2 alias. Cover both protocols with real offline encoding and six-route projection checks.
+
 ## [2.6.2] - 2026-12-12
 
 ### Changed
