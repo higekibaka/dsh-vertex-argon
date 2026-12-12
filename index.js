@@ -16,7 +16,7 @@ import {
   installGemini4PiAiPatch,
   resolveConfigValues,
   detectPiAiArgonRoutes,
-  syncGemini4ReasoningOptions,
+  reconcileGemini4ReasoningSelection,
   PROVIDER,
   NATIVE_PROVIDER,
   LEVELS,
@@ -234,7 +234,7 @@ export function apply(ctx, config) {
         ((proposed?.provider === 'google' || proposed?.provider === NATIVE_PROVIDER) &&
           /^(?:models\/)?gemini-4\b/i.test(proposed?.model ?? ''))
       ) {
-        return syncGemini4ReasoningOptions(proposed, proposed?.model)
+        return reconcileGemini4ReasoningSelection(proposed, proposed?.model)
       }
       return proposed
     })

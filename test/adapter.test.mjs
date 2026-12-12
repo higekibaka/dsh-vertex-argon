@@ -29,10 +29,12 @@ import {
   ensureGemini4ApiClientPatch,
   narrowMaxReasoning,
   syncGemini4ReasoningOptions,
+  reconcileGemini4ReasoningSelection,
   deepFreezeClone,
   canonicalizeJsonKeys,
 } from '../adapter.js'
 import { Config, apply } from '../index.js'
+import { resolveGemini4ReasoningLevel } from '../interactions-input.js'
 import { bodyBytes, fetchErrorCodes } from '../diagnostics.js'
 import { recordSchema, diagnosticWriter, createDiagnosticHub, diagnosticDomain } from '../diagnostic-store.js'
 import { shared } from '../runtime.js'
@@ -3038,4 +3040,89 @@ test('canonicalizeJsonKeys sorts object keys deterministically with cycle/depth 
   } finally {
     mode = 'tool'
   }
+})
+
+test('agent/request hook never echoes a level into the pinned reasoningEffort, so switching levels mid-session cannot conflict', async () => {
+  // Regression: the hook used to return { reasoning, reasoningEffort } from
+  // syncGemini4ReasoningOptions. The agent loop pins reasoningEffort to the step
+  // selection and rejects anything else, and requestProposal() never strips
+  // `reasoning`, so the field it wrote survived into later steps. Changing the
+  // level then produced "conflicting reasoning (medium) and reasoningEffort (high)".
+  let requestListener
+  const applyOnce = () => {
+    const cleanups = []
+    apply({
+      ...ctx,
+      effect: f => { const d = f(); if (typeof d === 'function') cleanups.push(d); return d },
+      on: (ev, fn) => { if (ev === 'agent/request') requestListener = fn },
+      llm: { registerAdapter: () => () => {} },
+    }, Config({}))
+    return () => { while (cleanups.length) { try { cleanups.pop()() } catch {} } }
+  }
+  const dispose = applyOnce()
+  try {
+    // Host-faithful requestProposal(): only adapterDefaults fields are stripped.
+    const requestProposal = header => {
+      if (header.adapterDefaults === undefined) return header.config
+      const proposal = { ...header.config }
+      if (header.adapterDefaults.reasoningEffort === true) delete proposal.reasoningEffort
+      if (header.adapterDefaults.maxTokens === true) delete proposal.maxTokens
+      return proposal
+    }
+    // Walk a session the way the loop does: each step folds the previous header,
+    // overlays the recorded selection, and demands the pair come back unchanged.
+    const runSession = async selections => {
+      let header
+      for (const selection of selections) {
+        const controls = header === undefined
+          ? {}
+          : (() => { const { provider: _p, model: _m, reasoningEffort: _r, ...rest } = requestProposal(header); return rest })()
+        const proposed = await requestListener({}, async () => ({ ...controls, ...selection }))
+        assert.equal(proposed.reasoningEffort, selection.reasoningEffort,
+          `hook changed the pinned reasoningEffort for selection ${selection.reasoningEffort ?? "adapter default"}`)
+        const resolvedConfig = {
+          provider: selection.provider, model: selection.model,
+          ...(proposed.reasoningEffort === undefined ? {} : { reasoningEffort: proposed.reasoningEffort }),
+          ...(proposed.reasoning === undefined ? {} : { reasoning: proposed.reasoning }),
+        }
+        // The adapter refuses conflicting dual fields before it ever dials out.
+        assert.doesNotThrow(() => resolveGemini4ReasoningLevel(resolvedConfig, selection.model, "medium"),
+          `dual reasoning fields disagreed at selection ${selection.reasoningEffort ?? "adapter default"}`)
+        const adapterDefaults = {
+          ...(proposed.reasoningEffort === undefined && resolvedConfig.reasoningEffort !== undefined ? { reasoningEffort: true } : {}),
+          ...(proposed.maxTokens === undefined && resolvedConfig.maxTokens !== undefined ? { maxTokens: true } : {}),
+        }
+        header = { config: resolvedConfig, ...(Object.keys(adapterDefaults).length ? { adapterDefaults } : {}) }
+      }
+    }
+    const base = { provider: PROVIDER, model: HYDROGEN_MODEL }
+    // Twice at medium (the state that looked healthy), then high, then back to default.
+    await runSession([
+      { ...base, reasoningEffort: "medium" },
+      { ...base, reasoningEffort: "medium" },
+      { ...base, reasoningEffort: "high" },
+      { ...base },
+      { ...base, reasoningEffort: "low" },
+    ])
+    // Starting from the adapter default and picking a level later must also hold.
+    await runSession([{ ...base }, { ...base }, { ...base, reasoningEffort: "high" }, { ...base }])
+  } finally { dispose() }
+
+  // A pinned selection owns reasoningEffort; reasoning follows it.
+  assert.deepEqual(
+    reconcileGemini4ReasoningSelection({ reasoningEffort: "high", reasoning: "medium" }, HYDROGEN_MODEL),
+    { reasoningEffort: "high", reasoning: "high" },
+  )
+  // Nothing pinned: drop the stale reasoning so the adapter default applies.
+  assert.deepEqual(
+    reconcileGemini4ReasoningSelection({ reasoning: "medium" }, HYDROGEN_MODEL),
+    {},
+  )
+  // Already agreed: untouched, so callers keep object identity.
+  const agreed = { reasoningEffort: "high", reasoning: "high" }
+  assert.equal(reconcileGemini4ReasoningSelection(agreed, HYDROGEN_MODEL), agreed)
+  // 'max' conformance narrowing is preserved (the model cannot receive it).
+  const maxed = reconcileGemini4ReasoningSelection({ reasoningEffort: "max" }, HYDROGEN_MODEL)
+  assert.equal(maxed.reasoningEffort, "xhigh")
+  assert.equal(maxed.reasoning, "xhigh")
 })
