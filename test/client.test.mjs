@@ -902,7 +902,7 @@ test('插件详情页仅传 view=page 时闭包仍提供 form 与 t，并可写�
   } finally { await r.close() }
 })
 
-test('UI copy, locales, and package metadata advertise 6 active models and note deprecated Argon auto-routing', async () => {
+test('UI copy, locales, and package metadata advertise 8 active models and note deprecated Argon auto-routing', async () => {
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   const zhLocale = JSON.parse(await readFile(new URL('../locale/zh.json', import.meta.url), 'utf8'))
   const enLocale = JSON.parse(await readFile(new URL('../locale/en.json', import.meta.url), 'utf8'))
@@ -910,13 +910,13 @@ test('UI copy, locales, and package metadata advertise 6 active models and note 
   assert.equal(manifest.name, 'dsh-vertex-argon')
   assert.match(manifest.version, /^\d+\.\d+\.\d+(?:[-+].+)?$/)
   assert.equal(manifest.keywords.includes('gemini-4-argon'), false, 'deprecated gemini-4-argon must not stay in active keywords')
-  for (const kw of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']) assert.ok(manifest.keywords.includes(kw), kw)
-  assert.match(manifest.description, /6 active models.*Carbon.*Hydrogen.*Neon/i)
+  for (const kw of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium']) assert.ok(manifest.keywords.includes(kw), kw)
+  assert.match(manifest.description, /8 active models.*Carbon.*Hydrogen.*Neon.*Helium/i)
   assert.match(manifest.description, /deprecated Argon auto-routes to Carbon/i)
 
-  assert.match(zhLocale.meta.description, /Carbon.*Hydrogen.*Neon.*六/)
+  assert.match(zhLocale.meta.description, /Carbon.*Hydrogen.*Neon.*Helium.*八/)
   assert.match(zhLocale.meta.description, /已废弃.*gemini-4-argon.*Carbon/)
-  assert.match(enLocale.meta.description, /6 active models.*Carbon.*Hydrogen.*Neon/i)
+  assert.match(enLocale.meta.description, /8 active models.*Carbon.*Hydrogen.*Neon.*Helium/i)
   assert.match(enLocale.meta.description, /deprecated gemini-4-argon auto-routes to Carbon/i)
 
   for (const language of ['zh', 'en']) {
@@ -924,9 +924,11 @@ test('UI copy, locales, and package metadata advertise 6 active models and note 
     try {
       const d = r.dictionary
       assert.equal(d.subtitle.includes('Argon'), false, `${language} subtitle must not list Argon as active`)
-      for (const token of ['Carbon', 'Hydrogen', 'Neon', '6']) assert.ok(d.subtitle.includes(token), `${language} subtitle missing ${token}`)
+      for (const token of ['Carbon', 'Hydrogen', 'Neon', 'Helium', '8']) assert.ok(d.subtitle.includes(token), `${language} subtitle missing ${token}`)
+      assert.match(d.toolRetrievalHint, /Helium/)
+      assert.match(d.reasoningHint, /Helium.*Minimal/)
       assert.equal(d.toolRetrievalHint.includes('Argon'), false, `${language} toolRetrievalHint must not list Argon as active`)
-      for (const id of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon']) {
+      for (const id of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium']) {
         assert.ok(d.step1.includes(id), `${language} step1 missing ${id}`)
         assert.ok(d.route.includes(id), `${language} route missing ${id}`)
         assert.ok(d.route.includes(id + '-google'), `${language} route missing ${id}-google`)

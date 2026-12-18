@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini 4 Adapter** (`dsh-vertex-argon`) are documented in this file.
 
+## [Unreleased]
+
+## [2.7.0] - 2026-12-19
+
+### Added
+- Support Gemini Helium on Vertex AI and Gemini API via GenerateContent and Interactions. Use only `gemini-helium` as the base ID on both channels, with `-google` reserved for local Gemini API routing.
+- Restore missing GenerateContent tool IDs for Helium on pi-ai versions that infer support from a numeric generation. Send `STATIC` for Helium video slices with explicit metadata.
+- Expose all five thinking levels including `minimal` on Helium, preserve the requested level in diagnostics and keep existing models, credentials and protocol gates unchanged.
+
 ## [2.6.3] - 2026-12-13
 
 ### Fixed

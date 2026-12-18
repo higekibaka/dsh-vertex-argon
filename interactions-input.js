@@ -9,7 +9,7 @@ export const CORE_RESIDENT_TOOLS = Object.freeze([
   'run_code', 'web_search', 'web_fetch',
 ])
 const CORE_RESIDENT_TOOL_SET = new Set(CORE_RESIDENT_TOOLS)
-const TOOL_RETRIEVAL_FAMILIES = new Set(['argon', 'carbon', 'hydrogen', 'neon'])
+const TOOL_RETRIEVAL_FAMILIES = new Set(['argon', 'carbon', 'hydrogen', 'neon', 'helium'])
 const ALLOWED_TOOL_CHOICES = new Set(['auto', 'any', 'none', 'validated'])
 const ALLOWED_REPLAY_STEP_TYPES = new Set([
   'thought', 'model_output', 'function_call',
@@ -18,14 +18,14 @@ const ALLOWED_REPLAY_STEP_TYPES = new Set([
 ])
 const MEDIA_CONTENT_TYPES = new Set(['image', 'audio', 'document', 'video'])
 
-export const OFFICIAL_GEMINI4_MODEL_RE = /^(?:models\/)?(gemini-4-(argon|carbon|hydrogen|neon))(-google)?$/i
+export const OFFICIAL_GEMINI4_MODEL_RE = /^(?:models\/)?(gemini-(?:4-(argon|carbon|hydrogen|neon)|helium))(-google)?$/i
 export const DEFAULT_OFFICIAL_MODEL = 'gemini-4-carbon'
 export function resolveOfficialGemini4Model(modelId) {
   if (typeof modelId !== 'string') return null
   const match = OFFICIAL_GEMINI4_MODEL_RE.exec(modelId)
   if (!match) return null
   const requestedModel = match[1].toLowerCase()
-  const family = match[2].toLowerCase()
+  const family = match[2]?.toLowerCase() ?? 'helium'
   const isGoogleApi = Boolean(match[3])
   const deprecated = family === 'argon'
   const upstreamModel = deprecated ? DEFAULT_OFFICIAL_MODEL : requestedModel
@@ -34,11 +34,11 @@ export function resolveOfficialGemini4Model(modelId) {
     upstreamModel,
     family,
     isGoogleApi,
-    supportsXhigh: family === 'hydrogen' || family === 'neon',
+    supportsXhigh: family === 'hydrogen' || family === 'neon' || family === 'helium',
     deprecated,
   }
 }
-/** Gemini API 官方直连模型判定（活跃 Carbon、Hydrogen、Neon 及已弃用 Argon 兼容路由，支持可选 models/ 前缀）。 */
+/** Gemini API 官方直连模型判定（活跃 Carbon、Hydrogen、Neon、Helium 及已弃用 Argon 兼容路由，支持可选 models/ 前缀）。 */
 export function isGoogleApiModel(modelId) {
   return resolveOfficialGemini4Model(modelId)?.isGoogleApi ?? false
 }
@@ -65,6 +65,22 @@ export function supportsInteractionsToolRetrieval({ model, route, protocol, mode
   if (mode !== 'explicit' && mode !== 'auto') return false
   return supportsInteractionsMidConvoUpdate({ model, route, protocol, apiVersion })
 }
+export const LEVELS = ['low', 'medium', 'high']
+export const HYDROGEN_LEVELS = [...LEVELS, 'xhigh']
+export const HELIUM_LEVELS = ['minimal', ...HYDROGEN_LEVELS]
+
+export function levelsForModel(modelId) {
+  const model = resolveOfficialGemini4Model(modelId)
+  if (model?.family === 'helium') return HELIUM_LEVELS
+  return model?.supportsXhigh ? HYDROGEN_LEVELS : LEVELS
+}
+
+export function reasoningRequirement(modelId) {
+  const levels = levelsForModel(modelId)
+  if (levels === HELIUM_LEVELS) return 'Gemini Helium requires minimal, low, medium, high, or xhigh thinking.'
+  return levels === HYDROGEN_LEVELS ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.'
+}
+
 export function defaultReasoningForModel(modelId) {
   const official = resolveOfficialGemini4Model(modelId)
   if (official) return official.supportsXhigh ? 'high' : 'medium'
@@ -72,8 +88,8 @@ export function defaultReasoningForModel(modelId) {
 }
 /** 统一校验 thinking/reasoning 双字段，显式非法或双字段互相冲突时当场失败，避免静默回退默认值。 */
 export function resolveGemini4ReasoningLevel(options, modelId, fallback = defaultReasoningForModel(modelId)) {
-  const supportsXhigh = Boolean(resolveOfficialGemini4Model(modelId)?.supportsXhigh)
-  const allowed = supportsXhigh ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high']
+  const allowed = levelsForModel(modelId)
+  const supportsXhigh = allowed.includes('xhigh')
   const validInputs = new Set([...allowed, 'max'])
   const normalize = value => {
     if (value === undefined) return undefined
@@ -651,7 +667,7 @@ export async function buildInteractionRequest(options, settings = {}) {
     if (resolvedReasoning.errorType === 'conflict') {
       throw new Error('Conflicting reasoning and reasoningEffort options in Interactions request.')
     }
-    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
+    throw new Error(reasoningRequirement(upstreamModel))
   }
   const level = resolvedReasoning.level
   if (settings.background && !settings.store) throw new Error('Background Interactions requires explicit storage consent.')
@@ -1408,16 +1424,19 @@ export function generateContentHistory(options, defaultModel = options?.model) {
     const replay=message.source?.replayState?.response
     const interactionsReplay=replay?.api===INTERACTIONS_REPLAY_API
     const sourceResolved=resolveOfficialGemini4Model(message.source?.model)
-    const carbonBackedLegacyArgon=Boolean(targetModel)&&!interactionsReplay&&
+    // Only trust a local alias when the replay proves this exact canonical model and route.
+    const aliasTarget = (sourceResolved?.deprecated || sourceResolved?.family === 'helium')
+      ? sourceResolved.upstreamModel + (sourceResolved.isGoogleApi ? '-google' : '')
+      : undefined
+    const canonicalReplay=Boolean(targetModel)&&!interactionsReplay&&
       message.source?.provider===targetProvider&&
-      Boolean(sourceResolved?.deprecated)&&
-      (sourceResolved.isGoogleApi?'gemini-4-carbon-google':'gemini-4-carbon')===targetModel&&
+      message.source.model!==targetModel&&aliasTarget===targetModel&&
       replay!==undefined&&replay!==null&&
       replay.provider===targetProvider&&
       replay.model===targetModel
-    const effectiveSourceModel=carbonBackedLegacyArgon?targetModel:message.source?.model
+    const effectiveSourceModel=canonicalReplay?targetModel:message.source?.model
     // 只降级带推理块或工具调用的跨模型历史；纯文本消息仍由签名桥按 !same 自行剥离独立签名。
-    // 若旧 Argon 会话内刚产生的回合已由 Carbon 实际生成（replay.model === targetModel），
+    // 若本地别名会话内刚产生的回合已由规范模型实际生成（replay.model === targetModel），
     // 则把 outbound source.model 对齐到 targetModel 以保持 pi-ai 原生签名与工具循环连续性；
     // 真正升级前的旧 Argon 历史（replay.model !== targetModel 或无 replay）仍按跨模型安全降级。
     const crossModel=Boolean(targetModel)&&(
@@ -1438,7 +1457,7 @@ export function generateContentHistory(options, defaultModel = options?.model) {
         }
         if(matchIndex!==-1)claimedToolIndices.add(matchIndex)
       }
-      if(carbonBackedLegacyArgon){
+      if(canonicalReplay){
         changed=true
         return {...message,source:{...message.source,model:targetModel}}
       }
@@ -1457,7 +1476,7 @@ export function generateContentHistory(options, defaultModel = options?.model) {
         }
         return {
           ...message,
-          ...(carbonBackedLegacyArgon?{source:{...message.source,model:targetModel}}:{}),
+          ...(canonicalReplay?{source:{...message.source,model:targetModel}}:{}),
           content:message.content.map(block=>block?.type==='text'&&hasPollutedAssistantText(block.text)?{...block,text:scrubPollutedAssistantText(block.text)||'[Previous model reasoning omitted when switching protocols.]'}:block),
         }
       }

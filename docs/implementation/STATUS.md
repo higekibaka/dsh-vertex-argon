@@ -1,10 +1,61 @@
-# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.6.3）
+# Gemini 4 Adapter（dsh-vertex-argon）发版状态与验证账本（v2.7.0）
 
-- **用户工程版本**：`2.6.3`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
+- **用户工程版本**：`2.7.0`（展示品牌名 **Gemini 4 Adapter**，底层包名保持 `dsh-vertex-argon`），以 [package.json](<../../package.json>) 为准。
 - **声明兼容**：DSH `>=0.2.0-rc.2`；Node.js `^22.19.0 || >=24.0.0`。以 [package.json](<../../package.json>) 为准。
-- **本轮范围**：`v2.6.3` 修正 DSH 0.3 RC1 的图片请求参数。GenerateContent 补全已解析的单图预算；Interactions 同步声明硬上限与编码目标，保留旧版字段。
-- **验证状态**：2026-12-13，Windows + Node.js `v24.12.0` + DSH 0.3 RC1，兼容性专项 28/28 通过。用相同测试对照 `v2.6.2`：全量 767 项，失败从 72 项降至 50 项，新增失败 0 项，跳过 0 项。剩余为界面、签名回放、错误响应和生命周期等既有用例，不能据此宣称全量通过。未向云端模型发请求。
+- **本轮范围**：`v2.7.0` 在 Gemini Developer API 与 Vertex AI 两个通道中增加 Gemini Helium。正式基础型号仅 `gemini-helium`；本地 `-google` 后缀不发给上游。
+- **前版范围**：`v2.6.3` 修正 DSH 0.3 RC1 的图片请求参数。GenerateContent 补全已解析的单图预算；Interactions 同步声明硬上限与编码目标，保留旧版字段。
+- **前版验证状态**：2026-12-13，Windows + Node.js `v24.12.0` + DSH 0.3 RC1，兼容性专项 28/28 通过。用相同测试对照 `v2.6.2`：全量 767 项，失败从 72 项降至 50 项，新增失败 0 项，跳过 0 项。剩余为界面、签名回放、错误响应和生命周期等既有用例，不能据此宣称全量通过。未向云端模型发请求。
 - **历史结果**：`v2.6.2` 的 `store: false` 修复在 2026-12-12 当时的环境下曾通过 830 项离线测试；与本轮宿主和测试集合不同。
+
+## v2.7.0：Gemini Helium（2026-12-19，Asia/Shanghai）
+
+- 目标：在 `5b6824e`（2.6.3）基础上新增双端 Helium，仅用正式型号，保留旧模型原有路由。正式型号与资料见[主文档](<../../README.md#gemini-helium型号与配置>)。以下插件回归使用离线请求替身；单独的官方 API 直测见下节。
+- 环境：Windows、Node.js v24.12.0、DSH 0.3.0-rc.3、pi-ai 1.9.0。用同一套更新后的测试和夹具在独立源码副本中对比，旧版仅同步测试。
+- 初次接入全量：旧版 776 项中通过 713、失败 63；新版通过 726、失败 50。两边退出码均为 1，跳过和取消均为 0。逐项比对失败用例名，减少 13 项，新增 0 项。首个旧版差异为仅声明 Google Helium 时列出 `gemini-4-carbon` 而非 `gemini-helium-google`。
+- 新版首个失败是 `client-conversation.test.mjs` 未识别宿主静态模块表和启动边界；其余既有失败涉及宿主界面、错误响应、生命周期和签名回放等。**全量未通过**。
+- 专项：23/23 通过，退出码 0，未跳过。覆盖原生和适配器入口、配置切换、双端双协议的实际序列化、五档与诊断、历史隔离、并行调用逆序回传、显式视频切片、图片预算与双语说明。
+
+```sh
+node --experimental-transform-types --import ./test/offline-guard.mjs --import ./test/host-loader.mjs --test --test-isolation=none --test-reporter=tap test/*.test.mjs
+node --experimental-transform-types --import ./test/offline-guard.mjs --import ./test/host-loader.mjs --test --test-isolation=none --test-reporter=tap --test-name-pattern="Helium|installGemini4PiAiPatch covers|abort, config|all eight active|UI copy, locales|Neon configs|GenerateContent E2E|Interactions E2E|gate matrix|all Hydrogen and Neon|auto-detects google" test/adapter.test.mjs test/protocol-adapter.test.mjs test/client.test.mjs test/compatibility-0.2.1.test.mjs test/file-slicing-protocol.test.mjs test/mid-conversation.test.mjs
+```
+
+### 线上核验：Gemini Developer API 双 ID（2026-12-19 00:09，Asia/Shanghai）
+
+直接访问 `generativelanguage.googleapis.com/v1beta`，使用同一凭据，未经过适配器的别名转换，也未跟随重定向。仅核验上游身份，不代表桌面插件端到端实测。
+
+- `models.list` 实际同时列出两条记录。`models.get` 均为 HTTP 200；各 12 个字段中只有 `name`、`displayName`、`description` 不同，均未提供 `baseModelId`。两者 `version` 均为 `3.0`，输入上限 1,048,576，输出上限 65,536，支持 `generateContent`、`countTokens`、`batchGenerateContent`。
+- 分别以两个原始 ID 调一次 `:generateContent`。相同提示 `Reply with only the digit 7.`，`thinkingLevel=MINIMAL`、`maxOutputTokens=64`、`store=false`，均为 `standard`。
+
+| 请求 ID | HTTP | 响应 `modelVersion` | 输出 / 终止原因 | 输入 / 输出 token |
+|---|---|---|---|---|
+| `gemini-helium` | 200 | `gemini-helium` | `7` / `STOP` | 42 / 2 |
+| `gemini-4-helium` | 200 | `gemini-helium` | `7` / `STOP` | 42 / 2 |
+
+据服务端版本回执，两个名称在此次 GenerateContent 调用中解析为同一个模型版本。
+
+### 双端交叉核验：Gemini API 和 Vertex AI（2026-12-19 00:15～00:16，Asia/Shanghai）
+
+延续上面的同一提示、`minimal` 和 64 token 上限，直连官方 REST 接口，每组每个原始 ID 各一次，不通过插件改名或自动重试。Gemini API 使用 `v1beta` 和 `Api-Revision: 2026-05-20`；Vertex AI 使用同一项目的应用默认凭据（ADC）、`global`、`v1beta1`，不加该版本头。两端 Interactions 均设 `stream=false`、`store=false`、`background=false`。
+
+| 接口 | 请求 ID | HTTP | 服务端模型字段或错误 | 总 token |
+|---|---|---|---|---:|
+| Gemini Interactions | `gemini-helium` | 200 | `model=gemini-helium` | 44 |
+| Gemini Interactions | `gemini-4-helium` | 200 | `model=gemini-helium` | 57 |
+| Vertex GenerateContent | `gemini-helium` | 200 | `modelVersion=gemini-helium` | 44 |
+| Vertex GenerateContent | `gemini-4-helium` | 404 | `NOT_FOUND` | 未报告 |
+| Vertex Interactions | `gemini-helium` | 200 | `model=gemini-helium` | 44 |
+| Vertex Interactions | `gemini-4-helium` | 400 | `invalid_request`，不支持该型号 | 未报告 |
+
+成功请求均返回 `7`，输入 42、可见输出 2 token。Gemini Interactions 带 `4` 的一次另有 13 个思考 token，说明 `minimal` 并非完全关闭思考；单次差异不能说明两种拼法成本或性能不同。两轮 6 次成功推理共报告 277 token，不含计数请求。
+
+另用同一提示核验 Vertex `countTokens`：`v1` 与 `v1beta1` 均为正式 ID HTTP 200（8 token）、带 `4` 的 ID HTTP 404（`NOT_FOUND`）。计数与生成用量口径不同，不据此推定 `v1` 的生成权限。
+
+**结论**：Gemini Developer API 在这两种协议中接受带 `4` 的名称；该 Vertex 项目不接受。因此插件只保留正式型号，不做兼容映射。仅对本次凭据和端点负责，不能推断共享配额、永久别名或相同权重。未改桌面配置，未做限流压测。
+
+### 仅保留正式型号（2026-12-19）
+
+用更新后的相同测试对比移除别名前后。776 项中通过 719 → 726、失败 57 → 50，均无跳过或取消，退出码均为 1。新增的 7 项差异均为带代际数字的输入或回放不再匹配；剩余 50 项失败名称与错误类型无变化。
 
 ## 1. 生产文件边界
 

@@ -18,6 +18,7 @@ import {
   isGoogleApiModel,
   isHydrogenModel,
   isNeonModel,
+  isGemini4ModelId,
   supportsXhighReasoning,
   levelsForModel,
   thinkingLevelMapFor,
@@ -333,7 +334,39 @@ test('auto-detects google & google-vertex Hydrogen configs and exposes active Ca
   assert.equal(wire.length, before)
 })
 
-test('auto-detects google & google-vertex Neon configs and exposes all six active official models', async () => {
+test('Helium: native declarations require the official ID and invalidate profiles without enabling unrelated routes', async () => {
+  const providers = {
+    google: { models: [{ id: 'models/GEMINI-4-HELIUM' }] },
+    'google-vertex': { models: [{ id: 'gemini-helium-preview' }] },
+  }
+  const mock = { get: k => k === 'configEditor' ? {
+    entries: () => [{ options: { id: 'llm-pi-ai', config: { providers } } }],
+  } : ctx.get(k) }
+  const adapter = createArgonAdapter(mock, {})
+  const ids = async () => (await adapter.listModels(PROVIDER)).map(m => m.id)
+  assert.equal(isGemini4ModelId('models/GEMINI-4-HELIUM'), false)
+  assert.equal(isGemini4ModelId('gemini-4-helium-google'), false)
+  assert.deepEqual(await ids(), [CARBON_MODEL])
+  providers.google.models.push({ id: 'models/GEMINI-HELIUM' }, { id: 'gemini-helium' })
+  assert.deepEqual(await ids(), ['gemini-helium-google'])
+  providers['google-vertex'].models.push({ id: 'models/gemini-helium' })
+  assert.deepEqual(await ids(), ['gemini-helium', 'gemini-helium-google'])
+  for (const provider of Object.values(providers)) {
+    provider.models.push(...[CARBON_MODEL, HYDROGEN_MODEL, NEON_MODEL].map(id => ({ id })))
+  }
+  const all = await ids()
+  assert.equal(all.length, 8)
+  assert.equal(new Set(all).size, 8)
+  providers['google-vertex'].models.splice(1, 1)
+  assert.deepEqual(await ids(), all.filter(id => id !== 'gemini-helium'))
+  providers['google-vertex'].models.push({ id: 'gemini-helium' })
+  providers.google.models = [{ id: 'gemini-helium-google' }]
+  assert.equal((await ids()).length, 4)
+  providers['google-vertex'].models = []
+  assert.deepEqual(await ids(), [CARBON_MODEL])
+})
+
+test('auto-detects google & google-vertex Neon configs and exposes the six configured models', async () => {
   assert.equal(isNeonModel(NEON_MODEL), true)
   assert.equal(isNeonModel(GOOGLE_API_NEON_MODEL), true)
   assert.equal(isNeonModel('models/gemini-4-neon'), true)
@@ -968,9 +1001,11 @@ test('abort, config validation, legacy max listener migration and scoped registr
   assert.equal(nativeVertexNeon.reasoningEffort, 'xhigh')
   const nativeGoogleNeon = await requestListener({}, async () => ({ provider: 'google', model: 'models/gemini-4-neon', reasoningEffort: 'max' }))
   assert.equal(nativeGoogleNeon.reasoningEffort, 'xhigh')
+  const nativeHelium = await requestListener({}, async () => ({ provider: 'google', model: 'models/gemini-helium', reasoningEffort: 'max' }))
   const nativeCarbon = await requestListener({}, async () => ({ provider: 'google', model: 'gemini-4-carbon', reasoningEffort: 'max' }))
   assert.equal(nativeCarbon.reasoningEffort, 'high')
   cleanup()
+  assert.equal(nativeHelium.reasoning, 'xhigh')
   assert.ok(disposed)
   mode = 'malformed'
   const malformed = await collect(createArgonAdapter(ctx, config).stream(req('medium')))
@@ -1655,6 +1690,22 @@ test('installGemini4PiAiPatch covers pre-enabled models, provider.stream, PiAiAd
 
     assert.throws(() => piProvider.stream(neonPreEnabled, { messages: [] }, { apiKey: 'fixture', thinking: { enabled: false } }), /does not support/)
     assert.throws(() => piProvider.stream(neonPreEnabled, { messages: [] }, { apiKey: 'fixture', thinking: { level: 'MINIMAL' } }), /does not support/)
+
+    const helium = { ...neonPreEnabled, id: 'gemini-helium' }
+    delete helium.thinkingLevelMap
+    const heliumProvider = { ...baseProvider, getModels: () => [helium] }
+    const heliumProfile = { ...profiles.get('google'), piProvider: heliumProvider, configuredMaxTokens: new Map([[helium.id, 65536]]) }
+    const native = new PiAiAdapter({
+      profiles: () => new Map([['google', heliumProfile]]),
+      resolveApiKey: async () => 'offline',
+      auth: { authContext: { env: async () => undefined, fileExists: async () => false } },
+    })
+    const preparedHelium = await native.prepareCall('google', helium.id)
+    assert.equal(helium.thinkingLevelMap?.minimal, 'minimal')
+    assert.throws(() => preparedHelium.stream({ ...req('high', MODEL), provider: 'google' }), { code: 'INVALID_REQUEST' })
+    const turns = await collect(preparedHelium.stream({ ...req('minimal', helium.id), provider: 'google' }))
+    assert.equal(turns.at(-1).reason.kind, 'stop')
+    assert.equal(wire.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'MINIMAL')
 
     const preparedNative = await piAdapter.prepareCall('google', NEON_MODEL)
     assert.throws(() => preparedNative.stream({ ...req('high', MODEL), provider: 'google' }), { code: 'INVALID_REQUEST' })

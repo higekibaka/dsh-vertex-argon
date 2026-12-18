@@ -6,6 +6,7 @@ import { interactionExitReason } from './interaction-lifecycle.js'
 import { resolveServicePolicy } from './service-level.js'
 import {
   resolveGemini4ReasoningLevel,
+  reasoningRequirement,
   defaultReasoningForModel,
   isGoogleApiModel,
   officialUpstreamModel,
@@ -24,7 +25,7 @@ export function assertInteractionOptions(options, cfg, route) {
     if (resolvedReasoning.errorType === 'conflict') {
       throw new Error('Conflicting reasoning and reasoningEffort options in Interactions request.')
     }
-    throw new Error(resolvedReasoning.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
+    throw new Error(reasoningRequirement(options.model))
   }
   const level = resolvedReasoning.level
   if (cfg.interactionsBackground && !cfg.allowInteractionStorage) throw new Error('Background Interactions requires explicit cloud-storage consent in Gemini 4 Adapter settings.')

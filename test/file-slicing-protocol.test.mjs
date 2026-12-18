@@ -417,6 +417,54 @@ test('Interactions E2E: tool-search HTTP 400 fallback replaces sliced media bloc
   }
 })
 
+test('Helium: GenerateContent videoMetadata uses STATIC only for explicit slices', async () => {
+  const hub = createFileSliceHub()
+  try {
+    const model = 'gemini-helium-google'
+    const config = makeConfig({ googleProtocol: 'generate-content', routes: { hasGoogleHelium: true } })
+    const adapter = createArgonAdapter(makeCtx(), config, undefined, undefined, undefined, undefined, undefined, undefined, hub)
+    const calls = [{ callId: 'segment' }, { callId: 'whole' }]
+    for (const { callId } of calls) {
+      hub.registerSlice({
+        sessionId: SESSION_ID, route: 'google-generative-ai', principalHash: PRINCIPAL_HASH,
+        callId, category: 'video', mimeType: 'video/mp4', expirationTimeMs: Date.now() + 3600_000,
+        name: `files/${callId}`, uri: `https://generativelanguage.googleapis.com/v1beta/files/${callId}`,
+        displayName: `${callId}.mp4`, slice: callId === 'segment' ? { startOffset: '5s', fps: 1 } : {},
+      })
+    }
+    const messages = await buildGenerateContentHistory(adapter, model, calls)
+    const chunks = await collect(adapter.stream({ provider: PROVIDER, model, maxTokens: 512, sessionId: SESSION_ID, messages, tools: SLICE_TOOLS }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    const [segment, whole] = findGcFunctionResponses(wire.at(-1).body)
+    assert.ok(segment.parts, JSON.stringify(segment))
+    assert.deepEqual(segment.parts[0].videoMetadata, { startOffset: '5s', fps: 1 })
+    assert.equal(segment.parts[0].mediaProcessing, 'STATIC')
+    assert.equal(whole.parts[0].mediaProcessing, undefined)
+  } finally {
+    hub.close()
+  }
+})
+
+test('Helium: GenerateContent keeps signed parallel call IDs and reverse-order results on both channels', async () => {
+  const config = makeConfig({ googleProtocol: 'generate-content', routes: { hasGoogleHelium: true, hasVertexHelium: true } })
+  const adapter = createArgonAdapter(makeCtx(), config)
+  for (const model of ['gemini-helium', 'gemini-helium-google']) {
+    const calls = [{ callId: 'first' }, { callId: 'second' }]
+    const [user, assistant, first, second] = await buildGenerateContentHistory(adapter, model, calls)
+    const chunks = await collect(adapter.stream({
+      provider: PROVIDER, model, maxTokens: 512, sessionId: SESSION_ID,
+      messages: [user, assistant, second, first], tools: SLICE_TOOLS,
+    }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    const { body } = wire.at(-1)
+    const parts = body.contents.flatMap(c => c.parts).filter(p => p.functionCall)
+    assert.deepEqual(parts.map(p => p.functionCall.id), ['first', 'second'])
+    assert.equal(parts[0].thoughtSignature, Buffer.from('gc-slice-sig').toString('base64'))
+    assert.equal(parts[1].thoughtSignature, undefined)
+    assert.deepEqual(findGcFunctionResponses(body).map(r => r.id), ['second', 'first'])
+  }
+})
+
 test('GenerateContent E2E: wire JSON preserves functionResponse.parts metadata, mediaResolution, $ref, and normalized toolCallId', async () => {
   const nowMs = 1_700_000_000_000
   const expMs = nowMs + 48 * 3600_000

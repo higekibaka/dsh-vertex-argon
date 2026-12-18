@@ -85,16 +85,17 @@ for (const protocol of ['interactions', 'generate-content']) for (const model of
   })
 }
 for (const protocol of ['interactions', 'generate-content']) {
-  test(protocol + ': all six active routes set valid byte limits for a screenshot', () => {
+  test(protocol + ': all eight active routes set valid byte limits for a screenshot', () => {
     const config = cfg(protocol)
     Object.assign(config.routes, {
       hasVertexCarbon: true, hasGoogleCarbon: true,
       hasVertexHydrogen: true, hasGoogleHydrogen: true,
       hasVertexNeon: true, hasGoogleNeon: true,
+      hasVertexHelium: true, hasGoogleHelium: true,
     })
     const adapter = createArgonAdapter(context(), config)
-    for (const family of ['carbon', 'hydrogen', 'neon']) for (const suffix of ['', '-google']) {
-      const model = `gemini-4-${family}${suffix}`
+    for (const id of ['gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium']) for (const suffix of ['', '-google']) {
+      const model = id + suffix
       const target = adapter.imageRequestTarget(PROVIDER, model, { width: 1923, height: 1234 })
       assert.deepEqual([target.width, target.height], [1923, 1234], model)
       assertImageBudget(target, protocol)

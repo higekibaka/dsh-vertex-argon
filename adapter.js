@@ -12,6 +12,9 @@ import {
   isGoogleApiModel,
   officialUpstreamModel as resolveOfficialUpstreamModel,
   resolveGemini4ReasoningLevel,
+  levelsForModel,
+  LEVELS,
+  reasoningRequirement,
   defaultReasoningForModel,
   canonicalizeJsonKeys,
   TOOL_RETRIEVAL_MODES,
@@ -47,26 +50,28 @@ export const HYDROGEN_MODEL = 'gemini-4-hydrogen'
 export const GOOGLE_API_HYDROGEN_MODEL = 'gemini-4-hydrogen-google'
 export const NEON_MODEL = 'gemini-4-neon'
 export const GOOGLE_API_NEON_MODEL = 'gemini-4-neon-google'
+export const HELIUM_MODEL = 'gemini-helium'
+export const GOOGLE_API_HELIUM_MODEL = 'gemini-helium-google'
 /** 官方直连（Vertex AI / Gemini API）对应的上游模型 ID；空值与已弃用 Argon 均路由至 Carbon，未知非空模型报错。 */
 export function officialUpstreamModel(modelId) {
   return resolveOfficialUpstreamModel(modelId, {
     createError: (message, code) => new LlmError(message, code),
   })
 }
-export const LEVELS = ['low', 'medium', 'high']
-/**
- * Gemini 4 Hydrogen 与 Neon 支持的第四档 xhigh（官方默认 high）。
- * Argon / Carbon 的允许集合必须严格维持三档，绝不泄漏 xhigh。
- */
-export const HYDROGEN_LEVELS = ['low', 'medium', 'high', 'xhigh']
+export { LEVELS, HYDROGEN_LEVELS, HELIUM_LEVELS, levelsForModel } from './interactions-input.js'
 export const MAX_SINGLE_CALL_TOKENS = 65536
 export const MAX_LONG_DECODE_TOKENS = 1048576
 const COMPACTION_HEADROOM_FLOOR = 131072
 const MAX_TOKENS_CEILING = Symbol('argonMaxTokensCeiling')
 const ENV_KEYS = ['GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_CLOUD_API_KEY']
-const DEFAULT_THINKING_MAP = { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null }
-/** Hydrogen 与 Neon 的档位映射：把 xhigh 放行到 thinkingConfig。 */
-const HYDROGEN_THINKING_MAP = { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: null }
+
+// Keep directory order and the two channel IDs explicit; Helium has no generation number.
+const ACTIVE_MODELS = [
+  ['Carbon', CARBON_MODEL, GOOGLE_API_CARBON_MODEL, 'Gemini 4 Carbon'],
+  ['Hydrogen', HYDROGEN_MODEL, GOOGLE_API_HYDROGEN_MODEL, 'Gemini 4 Hydrogen'],
+  ['Neon', NEON_MODEL, GOOGLE_API_NEON_MODEL, 'Gemini 4 Neon'],
+  ['Helium', HELIUM_MODEL, GOOGLE_API_HELIUM_MODEL, 'Gemini Helium'],
+]
 
 /** Hydrogen 模型 ID 判定：同时识别 `gemini-4-hydrogen` 与 `gemini-4-hydrogen-google`（可带 models/ 前缀）。 */
 export function isHydrogenModel(modelId) {
@@ -78,19 +83,14 @@ export function isNeonModel(modelId) {
   return resolveOfficialGemini4Model(modelId)?.family === 'neon'
 }
 
-/** 判断模型是否支持 xhigh 第四档思考（Hydrogen 与 Neon）。 */
+/** 判断模型是否支持 xhigh（Hydrogen、Neon 和 Helium）。 */
 export function supportsXhighReasoning(modelId) {
   return resolveOfficialGemini4Model(modelId)?.supportsXhigh ?? false
 }
 
-/** 模型对应的合法思考档位集合：Hydrogen 与 Neon 放行 xhigh。 */
-export function levelsForModel(modelId) {
-  return supportsXhighReasoning(modelId) ? HYDROGEN_LEVELS : LEVELS
-}
-
-/** 模型对应的档位映射表：Hydrogen 与 Neon 放行 xhigh，其余模型仍为 null。 */
 export function thinkingLevelMapFor(modelId) {
-  return supportsXhighReasoning(modelId) ? HYDROGEN_THINKING_MAP : DEFAULT_THINKING_MAP
+  const levels = levelsForModel(modelId)
+  return { off: null, minimal: null, xhigh: null, max: null, ...Object.fromEntries(levels.map(level => [level, level])) }
 }
 
 function assertPlainRequestOptions(options) {
@@ -117,7 +117,7 @@ function validateExplicitReasoningFields(options, modelId, fallback = 'medium') 
   return result
 }
 
-// The host's agent/request hook already narrows 'max' to 'high'. Direct adapter
+// The host's agent/request hook already narrows 'max' to the model ceiling. Direct adapter
 // callers (advisor tools calling adapter.stream / prepareCall().stream) bypass
 // that hook, so the same narrowing has to happen at this boundary too.
 export function narrowMaxReasoning(options, modelId = options?.model) {
@@ -128,7 +128,7 @@ export function narrowMaxReasoning(options, modelId = options?.model) {
   const effort = normalize(options.reasoningEffort)
   if (reasoning === null || effort === null) return options
   if (reasoning !== 'max' && effort !== 'max') return options
-  // Hydrogen 与 Neon 的最高档是 xhigh；其余模型仍是 high。
+  // Hydrogen、Neon 与 Helium 的最高档是 xhigh；其余模型仍是 high。
   const ceiling = supportsXhighReasoning(modelId) ? 'xhigh' : 'high'
   return { ...options, reasoning: ceiling, reasoningEffort: ceiling }
 }
@@ -141,9 +141,10 @@ export function syncGemini4ReasoningOptions(options, modelId = options?.model) {
   return { ...options, reasoning: result.level, reasoningEffort: result.level }
 }
 
-function mapLegacyArgonAlias(provider, model) {
+function mapModelAlias(provider, model) {
   if (provider !== PROVIDER) return model
   const resolved = resolveOfficialGemini4Model(model)
+  if (resolved?.family === 'helium') return resolved.canonicalId
   if (!resolved?.deprecated) return model
   return resolved.isGoogleApi ? GOOGLE_API_CARBON_MODEL : CARBON_MODEL
 }
@@ -174,13 +175,15 @@ function preparePinnedStreamOptions(options, expectedProvider, expectedModel, ca
 
 const readVal = v => (v && typeof v === 'object' && typeof v.get === 'function') ? v.get() : v
 
-export function isGemini4Model(model) {
-  return Boolean(
-    model &&
-    typeof model.id === 'string' &&
-    /^(?:models\/)?gemini-4\b/i.test(model.id) &&
-    (model.api === 'google-vertex' || model.api === 'google-generative-ai'),
+export function isGemini4ModelId(id) {
+  return typeof id === 'string' && (
+    /^(?:models\/)?gemini-4\b(?!-helium\b)/i.test(id) ||
+    resolveOfficialGemini4Model(id)?.family === 'helium'
   )
+}
+
+export function isGemini4Model(model) {
+  return isGemini4ModelId(model?.id) && (model.api === 'google-vertex' || model.api === 'google-generative-ai')
 }
 
 function googleKeyEnvironment(value) {
@@ -190,31 +193,35 @@ function googleKeyEnvironment(value) {
 
 export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
   if (explicitRoutes && typeof explicitRoutes === 'object') {
+    const hasVertexHelium = Boolean(explicitRoutes.hasVertexHelium)
+    const hasGoogleHelium = Boolean(explicitRoutes.hasGoogleHelium)
     const hasVertexHydrogen = Boolean(explicitRoutes.hasVertexHydrogen)
     const hasGoogleHydrogen = Boolean(explicitRoutes.hasGoogleHydrogen)
     const hasVertexNeon = Boolean(explicitRoutes.hasVertexNeon)
     const hasGoogleNeon = Boolean(explicitRoutes.hasGoogleNeon)
-    const hasExplicitVertexModel =
-      explicitRoutes.hasVertexCarbon !== undefined || hasVertexHydrogen || hasVertexNeon
+    const hasExplicitModel =
+      explicitRoutes.hasVertexCarbon !== undefined || hasVertexHydrogen || hasVertexNeon || hasVertexHelium || hasGoogleHelium
     const hasVertexCarbon = explicitRoutes.hasVertexCarbon !== undefined
       ? Boolean(explicitRoutes.hasVertexCarbon)
       : (explicitRoutes.hasVertexArgon === true
           ? true
           : (explicitRoutes.hasVertex !== undefined
               ? Boolean(explicitRoutes.hasVertex)
-              : !hasExplicitVertexModel))
+              : !hasExplicitModel))
     const hasGoogleCarbon = explicitRoutes.hasGoogleCarbon !== undefined
       ? Boolean(explicitRoutes.hasGoogleCarbon)
       : (explicitRoutes.hasGoogleArgon === true || Boolean(explicitRoutes.hasGoogle))
     return {
-      hasVertex: hasVertexCarbon || hasVertexHydrogen || hasVertexNeon,
-      hasGoogle: hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon,
+      hasVertex: hasVertexCarbon || hasVertexHydrogen || hasVertexNeon || hasVertexHelium,
+      hasGoogle: hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon || hasGoogleHelium,
       hasVertexCarbon,
       hasGoogleCarbon,
       hasVertexHydrogen,
       hasGoogleHydrogen,
       hasVertexNeon,
       hasGoogleNeon,
+      hasVertexHelium,
+      hasGoogleHelium,
       googleApiKeyEnv: googleKeyEnvironment(explicitRoutes.googleApiKeyEnv),
       googleBaseUrl: explicitRoutes.googleBaseUrl,
       vertexBaseUrl: explicitRoutes.vertexBaseUrl,
@@ -227,28 +234,28 @@ export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
       const providers = readVal(entry?.fiber?.config?.providers) ?? readVal(entry?.options?.config?.providers) ?? {}
       const googleCfg = providers?.google
       const vertexCfg = providers?.['google-vertex']
-      const hasModel = (list, re) => Array.isArray(list) && list.some(m => re.test(String(readVal(m?.id) ?? '')))
-      const googleModels = readVal(googleCfg?.models)
-      const vertexModels = readVal(vertexCfg?.models)
-      // Legacy gemini-4-argon entries in native host config enable same-route Carbon
-      // without re-registering deprecated Argon in getProfiles().
-      const hasGoogleCarbon = hasModel(googleModels, /^(?:models\/)?gemini-4-(?:carbon|argon)$/i)
-      const hasVertexCarbon = hasModel(vertexModels, /^(?:models\/)?gemini-4-(?:carbon|argon)$/i)
-      const hasGoogleHydrogen = hasModel(googleModels, /^(?:models\/)?gemini-4-hydrogen$/i)
-      const hasVertexHydrogen = hasModel(vertexModels, /^(?:models\/)?gemini-4-hydrogen$/i)
-      const hasGoogleNeon = hasModel(googleModels, /^(?:models\/)?gemini-4-neon$/i)
-      const hasVertexNeon = hasModel(vertexModels, /^(?:models\/)?gemini-4-neon$/i)
-      const hasGoogle = hasGoogleCarbon || hasGoogleHydrogen || hasGoogleNeon
-      const hasVertex = hasVertexCarbon || hasVertexHydrogen || hasVertexNeon || !hasGoogle
+      const configured = list => {
+        const models = new Set()
+        if (!Array.isArray(list)) return models
+        for (const item of list) {
+          const model = resolveOfficialGemini4Model(readVal(item?.id))
+          // Native declarations use base IDs only. Legacy Argon enables Carbon on that same channel.
+          if (model && !model.isGoogleApi) models.add(model.upstreamModel)
+        }
+        return models
+      }
+      const google = configured(readVal(googleCfg?.models))
+      const vertex = configured(readVal(vertexCfg?.models))
+      if (!google.size && !vertex.size) vertex.add(CARBON_MODEL)
+      const flags = {}
+      for (const [family, id] of ACTIVE_MODELS) {
+        flags[`hasGoogle${family}`] = google.has(id)
+        flags[`hasVertex${family}`] = vertex.has(id)
+      }
       return {
-        hasVertex,
-        hasGoogle,
-        hasVertexCarbon: hasVertexCarbon || (!hasGoogle && !hasVertexHydrogen && !hasVertexNeon),
-        hasGoogleCarbon,
-        hasVertexHydrogen,
-        hasGoogleHydrogen,
-        hasVertexNeon,
-        hasGoogleNeon,
+        hasVertex: vertex.size > 0,
+        hasGoogle: google.size > 0,
+        ...flags,
         googleApiKeyEnv: googleKeyEnvironment(readVal(googleCfg?.apiKeyEnv)),
         googleBaseUrl: readVal(googleCfg?.baseURL),
         vertexBaseUrl: readVal(vertexCfg?.baseURL),
@@ -264,6 +271,8 @@ export function detectPiAiArgonRoutes(ctx, explicitRoutes) {
     hasGoogleHydrogen: false,
     hasVertexNeon: false,
     hasGoogleNeon: false,
+    hasVertexHelium: false,
+    hasGoogleHelium: false,
     googleApiKeyEnv: 'GOOGLE_API_KEY',
   }
 }
@@ -627,6 +636,10 @@ function injectGenerateContentFileSlices(body, { sessionId, requestModel, sliceC
         contentChanged = true
         const baseResponse = fr.response && typeof fr.response === 'object' && !Array.isArray(fr.response) ? fr.response : {}
         const clonedPart = JSON.parse(JSON.stringify(res.part))
+        if (clonedPart.videoMetadata && requestModel.id === GOOGLE_API_HELIUM_MODEL) {
+          // AUTO and explicit video offsets, frame rates or content layers are incompatible.
+          clonedPart.mediaProcessing = 'STATIC'
+        }
         return {
           ...part,
           functionResponse: {
@@ -660,6 +673,40 @@ function injectGenerateContentFileSlices(body, { sessionId, requestModel, sliceC
     return { ...content, parts: nextParts }
   })
   return anyContentChanged ? { ...body, contents: nextContents } : body
+}
+
+// pi-ai 1.9 infers tool ID support from a numeric Gemini generation. Helium has
+// none. Match the signature-checked history, never IDs embedded in tool text.
+function restoreHeliumToolIds(payload, messages) {
+  if (!Array.isArray(payload?.contents)) return
+  const slots = []
+  for (const content of payload.contents) {
+    for (const part of content.parts ?? []) {
+      if (part.functionCall) slots.push({ kind: 'call', value: part.functionCall })
+      if (part.functionResponse) slots.push({ kind: 'result', value: part.functionResponse })
+    }
+  }
+  if (slots.every(({ value }) => value.id != null)) return
+  const history = []
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.stopReason !== 'error' && message.stopReason !== 'aborted') {
+      for (const block of message.content) {
+        if (block.type === 'toolCall') history.push({ kind: 'call', name: block.name, id: block.id })
+      }
+    } else if (message.role === 'toolResult') {
+      history.push({ kind: 'result', name: message.toolName, id: message.toolCallId })
+    }
+  }
+  // Reject synthetic or mismatched slots rather than associating an attachment by guesswork.
+  if (slots.length !== history.length || slots.some(({ kind, value }, index) => {
+    const expected = history[index]
+    return kind !== expected.kind || value.name !== expected.name || typeof expected.id !== 'string' || !expected.id ||
+      (value.id != null && value.id !== expected.id)
+  })) {
+    throw new LlmError('Cannot match Helium tool history to the generated payload.', 'INVALID_REQUEST')
+  }
+  // This is the fresh SDK payload, before any caller-provided onPayload hook.
+  for (const [index, { value }] of slots.entries()) value.id ??= history[index].id
 }
 
 export function gemini4StreamSimple(
@@ -724,6 +771,7 @@ export function gemini4StreamSimple(
       maxTokens: effectiveMaxTokens,
       async onProviderStreamEvent(chunk, model) { signatures.observe(chunk); await priorEvent?.(chunk, model) },
       async onPayload(payload, payloadModel) {
+        if (upstreamModelId === HELIUM_MODEL) restoreHeliumToolIds(payload, signatures.context.messages)
         const replacement = await prior?.(payload, payloadModel)
         let body = replacement === undefined ? payload : replacement
         if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.contents) || !body.config || typeof body.config !== 'object' || Array.isArray(body.config)) {
@@ -931,7 +979,7 @@ export function installGemini4PiAiPatch(recordDiagnostic, configInput = {}, resp
     !(instance instanceof ArgonAdapter) &&
     (provider === 'google' || provider === NATIVE_PROVIDER) &&
     typeof model === 'string' &&
-    /^(?:models\/)?gemini-4\b/i.test(model)
+    isGemini4ModelId(model)
   function patchedCurrent() {
     const snapshot = origCurrent.call(this)
     if (gen.active && snapshot?.profiles instanceof Map) {
@@ -1203,10 +1251,10 @@ export class ArgonAdapter extends LlmAdapter {
   providerInfo(provider) { return this.inner.providerInfo(provider) }
   providerRetryPolicy(provider) { return this.inner.providerRetryPolicy(provider) }
   imageRequestPricing(provider, model) {
-    return this.inner.imageRequestPricing?.(provider, mapLegacyArgonAlias(provider, model))
+    return this.inner.imageRequestPricing?.(provider, mapModelAlias(provider, model))
   }
   imageRequestTarget(provider, model, image) {
-    const targetModel = mapLegacyArgonAlias(provider, model)
+    const targetModel = mapModelAlias(provider, model)
     const cfg = this.configSnapshot?.()
     const protocol = isGoogleApiModel(targetModel) ? cfg?.googleProtocol : cfg?.vertexProtocol
     if (provider === PROVIDER && protocol === 'interactions' && this.interactionHandler) return interactionImageRequestTarget(image)
@@ -1217,7 +1265,7 @@ export class ArgonAdapter extends LlmAdapter {
     return this.inner.listModels(provider)
   }
   async resolveModel(provider, model, signal) {
-    const targetModel = mapLegacyArgonAlias(provider, model)
+    const targetModel = mapModelAlias(provider, model)
     const resolved = await this.inner.resolveModel(provider, targetModel, signal)
     const cfg = this.configSnapshot?.()
     const route = isGoogleApiModel(targetModel) ? 'google-generative-ai' : 'google-vertex'
@@ -1231,7 +1279,7 @@ export class ArgonAdapter extends LlmAdapter {
   }
   async prepareCall(provider, model, signal) {
     const cfg = this.configSnapshot?.()
-    const targetModel = mapLegacyArgonAlias(provider, model)
+    const targetModel = mapModelAlias(provider, model)
     const googleApi = isGoogleApiModel(targetModel)
     const route = googleApi ? 'google-generative-ai' : 'google-vertex'
     const protocol = googleApi ? cfg?.googleProtocol : cfg?.vertexProtocol
@@ -1257,7 +1305,7 @@ export class ArgonAdapter extends LlmAdapter {
           if (!check.ok) {
             const message = check.errorType === 'conflict'
               ? 'Conflicting reasoning and reasoningEffort options in Interactions request.'
-              : (check.supportsXhigh ? 'Gemini 4 (Hydrogen / Neon) requires low, medium, high, or xhigh thinking.' : 'Gemini 4 Carbon requires low, medium, or high thinking.')
+              : reasoningRequirement(targetModel)
             const code = check.errorType === 'conflict' ? 'INVALID_REQUEST' : 'UNSUPPORTED_REASONING_EFFORT'
             return (async function* () {
               yield { type: 'finish', reason: { kind: 'error', failure: { code, message } } }
@@ -1341,18 +1389,8 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       paygo: cfg.vertexPaygoOnly,
       raw: cfg.retainRawResponses,
       filesApi: cfg.allowGeminiFilesApi,
-      v: detected.hasVertex,
-      g: detected.hasGoogle,
-      vc: detected.hasVertexCarbon,
-      gc: detected.hasGoogleCarbon,
-      vh: detected.hasVertexHydrogen,
-      gh: detected.hasGoogleHydrogen,
-      vn: detected.hasVertexNeon,
-      gn: detected.hasGoogleNeon,
-      ge: detected.googleApiKeyEnv,
-      gb: detected.googleBaseUrl,
+      routes: detected,
       gav: interactionsApiVersionForRoute('google-generative-ai', detected),
-      vb: detected.vertexBaseUrl,
     })
     if (key === cachedKey && cachedProfiles) return cachedProfiles
     const auth = {
@@ -1381,95 +1419,24 @@ export function createArgonAdapter(ctx, configInput, nativeVertex = googleVertex
       },
     }
     const models = []
-    if (detected.hasVertexCarbon) {
-      models.push({
-        id: CARBON_MODEL,
-        name: detected.hasGoogle ? 'Gemini 4 Carbon (Vertex AI)' : 'Gemini 4 Carbon',
-        provider: PROVIDER,
-        api: 'google-vertex',
-        baseUrl: detected.vertexBaseUrl || 'https://{location}-aiplatform.googleapis.com',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...DEFAULT_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasVertexHydrogen) {
-      models.push({
-        id: HYDROGEN_MODEL,
-        name: detected.hasGoogle ? 'Gemini 4 Hydrogen (Vertex AI)' : 'Gemini 4 Hydrogen',
-        provider: PROVIDER,
-        api: 'google-vertex',
-        baseUrl: detected.vertexBaseUrl || 'https://{location}-aiplatform.googleapis.com',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...HYDROGEN_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasVertexNeon) {
-      models.push({
-        id: NEON_MODEL,
-        name: detected.hasGoogle ? 'Gemini 4 Neon (Vertex AI)' : 'Gemini 4 Neon',
-        provider: PROVIDER,
-        api: 'google-vertex',
-        baseUrl: detected.vertexBaseUrl || 'https://{location}-aiplatform.googleapis.com',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...HYDROGEN_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasGoogleCarbon) {
-      models.push({
-        id: GOOGLE_API_CARBON_MODEL,
-        name: 'Gemini 4 Carbon (Gemini API)',
-        provider: PROVIDER,
-        api: 'google-generative-ai',
-        baseUrl: detected.googleBaseUrl || 'https://generativelanguage.googleapis.com/v1beta',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...DEFAULT_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasGoogleHydrogen) {
-      models.push({
-        id: GOOGLE_API_HYDROGEN_MODEL,
-        name: 'Gemini 4 Hydrogen (Gemini API)',
-        provider: PROVIDER,
-        api: 'google-generative-ai',
-        baseUrl: detected.googleBaseUrl || 'https://generativelanguage.googleapis.com/v1beta',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...HYDROGEN_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
-    }
-    if (detected.hasGoogleNeon) {
-      models.push({
-        id: GOOGLE_API_NEON_MODEL,
-        name: 'Gemini 4 Neon (Gemini API)',
-        provider: PROVIDER,
-        api: 'google-generative-ai',
-        baseUrl: detected.googleBaseUrl || 'https://generativelanguage.googleapis.com/v1beta',
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: cfg.contextWindow,
-        maxTokens: cfg.maxTokens,
-        thinkingLevelMap: { ...HYDROGEN_THINKING_MAP },
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      })
+    for (const channel of ['Vertex', 'Google']) {
+      const google = channel === 'Google'
+      const label = google ? ' (Gemini API)' : detected.hasGoogle ? ' (Vertex AI)' : ''
+      for (const [family, vertexId, googleId, name] of ACTIVE_MODELS) {
+        if (!detected[`has${channel}${family}`]) continue
+        const id = google ? googleId : vertexId
+        models.push({
+          id, name: name + label, provider: PROVIDER,
+          api: google ? 'google-generative-ai' : 'google-vertex',
+          baseUrl: google
+            ? detected.googleBaseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+            : detected.vertexBaseUrl || 'https://{location}-aiplatform.googleapis.com',
+          reasoning: true, input: ['text', 'image'],
+          contextWindow: cfg.contextWindow, maxTokens: cfg.maxTokens,
+          thinkingLevelMap: thinkingLevelMapFor(id),
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        })
+      }
     }
     for (let i = 0; i < models.length; i++) {
       const mProtocol = models[i].api === 'google-generative-ai' ? cfg.googleProtocol : cfg.vertexProtocol

@@ -35,6 +35,101 @@ for(const [model,route,expectedUpstream]of [[GOOGLE_API_MODEL,'google-generative
  assert.equal(last.body.store,false);assert.equal(last.body.background,false)
  assert.equal(out.find(c=>c.type==='usage').usage.totalTokens,31)
 })
+
+test('Helium: only the official base ID is accepted on either channel', async () => {
+  for (const id of ['gemini-helium', 'models/GEMINI-HELIUM']) {
+    for (const suffix of ['', '-google']) {
+      const model = id + suffix
+      assert.equal(officialUpstreamModel(model), 'gemini-helium')
+      const body = await buildInteractionRequest({ ...req(model), reasoningEffort: 'minimal' })
+      assert.equal(body.model, 'gemini-helium')
+      assert.equal(body.generation_config.thinking_level, 'minimal')
+    }
+  }
+  for (const invalid of ['gemini-4-helium', 'models/Gemini-4-Helium-google', 'gemini-helium-preview', 'gemini-4-helium-001', 'gemini-helium-google-google', 'gemini-carbon']) {
+    assert.throws(() => officialUpstreamModel(invalid), { code: 'UNKNOWN_MODEL' })
+    await assert.rejects(buildInteractionRequest(req(invalid)), /Unknown Gemini 4 official model/)
+  }
+  for (const model of [MODEL, CARBON_MODEL, HYDROGEN_MODEL, NEON_MODEL]) {
+    await assert.rejects(buildInteractionRequest({ ...req(model), reasoningEffort: 'minimal' }), /requires low/)
+  }
+})
+
+for (const protocol of ['generate-content', 'interactions']) for (const google of [false, true]) {
+  const route = google ? 'google-generative-ai' : 'google-vertex'
+  const suffix = google ? '-google' : ''
+  const model = 'gemini-helium' + suffix
+  const rejected = 'gemini-4-helium' + suffix
+  test(`Helium: ${route} ${protocol} sends canonical ID and five levels, preserves diagnostics`, async () => {
+    const config = { googleProtocol: protocol, vertexProtocol: protocol, routes: { hasGoogleHelium: google, hasVertexHelium: !google } }
+    const diagnostics = []
+    const adapter = createArgonAdapter(ctx, config, undefined, undefined, rec => diagnostics.push(rec))
+    const levels = ['minimal', 'low', 'medium', 'high', 'xhigh']
+    assert.deepEqual((await adapter.listModels(PROVIDER)).map(m => m.id), [model])
+    const resolved = await adapter.resolveModel(PROVIDER, model)
+    assert.deepEqual(resolved.reasoning.efforts.map(e => e.id), levels)
+    assert.equal(resolved.toolUpdate === 'in-history', google && protocol === 'interactions')
+    await assert.rejects(adapter.prepareCall(PROVIDER, rejected), { code: 'UNKNOWN_MODEL' })
+    for (const effort of [...levels, undefined, 'max']) {
+      const level = effort === 'max' ? 'xhigh' : effort ?? 'high'
+      const prepared = await adapter.prepareCall(PROVIDER, model)
+      const index = wire.length
+      const chunks = await collect(prepared.stream({ ...req(model), reasoningEffort: effort }))
+      assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks.at(-1)))
+      assert.equal(wire.length, index + 1)
+      const { url, body } = wire[index]
+      assert.equal(url.includes('generativelanguage.googleapis.com'), google)
+      if (protocol === 'interactions') {
+        assert.equal(body.model, 'gemini-helium')
+        assert.equal(body.generation_config.thinking_level, level)
+        assert.equal(body.store, false)
+      } else {
+        assert.ok(url.includes('/models/gemini-helium:streamGenerateContent'), url)
+        assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingLevel: level.toUpperCase(), includeThoughts: true })
+      }
+      assert.doesNotMatch(JSON.stringify(body), /thinking_?budget|cached_?content/i)
+      const rec = recordSchema.parse(diagnostics.at(-1))
+      assert.equal(rec.thinkingLevel, level.toUpperCase())
+      assert.equal(rec.model, model)
+      assert.equal(rec.route, route)
+    }
+    const count = wire.length
+    const prepared = await adapter.prepareCall(PROVIDER, model)
+    assert.throws(() => prepared.stream(req(google ? 'gemini-helium' : 'gemini-helium-google')), { code: 'INVALID_REQUEST' })
+    const off = { ...req(model), reasoningEffort: 'off' }
+    if (protocol === 'interactions') {
+      const result = await collect(prepared.stream(off))
+      assert.match(result.at(-1).reason.failure.message, /minimal.*xhigh/)
+    } else {
+      assert.throws(() => prepared.stream(off), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+    }
+    assert.equal(wire.length, count)
+  })
+}
+
+test('Helium: tool retrieval stays on Gemini API beta, unknown IDs cannot cross replay boundaries', async () => {
+  const tool = { name: 'lookup', description: 'Look up a name', parameters: { type: 'object', properties: {} }, deferLoading: true }
+  for (const [model, route, apiVersion, enabled] of [
+    ['gemini-helium-google', 'google-generative-ai', 'v1beta', true],
+    ['gemini-helium-google', 'google-generative-ai', 'v1', false],
+    ['gemini-helium', 'google-vertex', 'v1beta1', false],
+  ]) {
+    const body = await buildInteractionRequest({ ...req(model), tools: [tool] }, { route, apiVersion })
+    assert.equal(body.tools.some(t => t.type === 'tool_search'), enabled)
+    assert.equal(body.tools.some(t => t.defer_loading), enabled)
+  }
+  const model = 'gemini-helium-google'
+  const replay = { provider: PROVIDER, model, api: 'google-generative-ai' }
+  const source = { provider: PROVIDER, model: 'gemini-4-helium-google', replayState: { response: replay } }
+  const turn = { role: 'assistant', source, content: [{ type: 'reasoning', text: 'fixture' }, { type: 'text', text: 'hello' }] }
+  const history = target => generateContentHistory({ ...req(target), messages: [turn] }).messages[0]
+  for (const other of [model, 'gemini-helium', GOOGLE_API_HYDROGEN_MODEL]) {
+    const degraded = history(other)
+    assert.deepEqual(degraded.content, [{ type: 'text', text: 'hello' }])
+    assert.equal(degraded.source?.replayState, undefined)
+  }
+})
+
 test('Interactions keeps Hydrogen native replay on the same model and degrades Argon/Carbon history to text',async()=>{
  const config=cfg();config.googleProtocol='interactions';config.vertexProtocol='interactions'
  config.routes={...config.routes,hasVertexHydrogen:true,hasGoogleHydrogen:true}

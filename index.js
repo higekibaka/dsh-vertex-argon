@@ -17,6 +17,7 @@ import {
   resolveConfigValues,
   detectPiAiArgonRoutes,
   syncGemini4ReasoningOptions,
+  isGemini4ModelId,
   PROVIDER,
   NATIVE_PROVIDER,
   LEVELS,
@@ -232,7 +233,7 @@ export function apply(ctx, config) {
       if (
         proposed?.provider === PROVIDER ||
         ((proposed?.provider === 'google' || proposed?.provider === NATIVE_PROVIDER) &&
-          /^(?:models\/)?gemini-4\b/i.test(proposed?.model ?? ''))
+          isGemini4ModelId(proposed?.model))
       ) {
         return syncGemini4ReasoningOptions(proposed, proposed?.model)
       }
